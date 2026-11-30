@@ -7,9 +7,9 @@ import android.os.Bundle
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
 import com.borrowbuddy.app.databinding.ActivityRequestItemBinding
+import com.borrowbuddy.app.model.CampusRequestRepository
 import com.borrowbuddy.app.model.GlanceRequest
 import com.google.firebase.auth.FirebaseAuth
-import com.google.firebase.firestore.FirebaseFirestore
 import java.util.Calendar
 
 class RequestItemActivity : AppCompatActivity() {
@@ -19,7 +19,6 @@ class RequestItemActivity : AppCompatActivity() {
     private var customNeededByStr = "Today, 5:00 PM"
 
     private val auth by lazy { FirebaseAuth.getInstance() }
-    private val firestore by lazy { FirebaseFirestore.getInstance() }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -127,16 +126,22 @@ class RequestItemActivity : AppCompatActivity() {
         }
 
         val user = auth.currentUser
-        val displayName = user?.displayName
+        if (user == null || user.uid.isBlank()) {
+            Toast.makeText(this, "Please sign in to broadcast a request", Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        val displayName = user.displayName
         val userName = if (!displayName.isNullOrBlank()) {
             displayName.split(" ").firstOrNull() ?: displayName
         } else {
-            "Harsh"
+            "Student"
         }
-        val avatarLetter = userName.firstOrNull()?.toString()?.uppercase() ?: "H"
+        val avatarLetter = userName.firstOrNull()?.toString()?.uppercase() ?: "S"
 
+        val now = System.currentTimeMillis()
         val glanceRequest = GlanceRequest(
-            id = "req_" + System.currentTimeMillis(),
+            id = "",
             name = userName,
             location = neededAt,
             item = itemName,
@@ -146,47 +151,47 @@ class RequestItemActivity : AppCompatActivity() {
             quantity = quantity,
             neededBy = neededBy,
             expirationHours = expirationHours,
-            state = "ACTIVE"
+            state = CampusRequestRepository.STATE_ACTIVE,
+            createdAt = now,
+            requesterUid = user.uid
         )
 
-        // Try writing to Firestore requests collection non-blocking
-        try {
-            val reqMap = hashMapOf(
-                "name" to glanceRequest.name,
-                "location" to glanceRequest.location,
-                "item" to glanceRequest.item,
-                "avatarLetter" to glanceRequest.avatarLetter,
-                "description" to glanceRequest.description,
-                "category" to glanceRequest.category,
-                "quantity" to glanceRequest.quantity,
-                "neededBy" to glanceRequest.neededBy,
-                "expirationHours" to glanceRequest.expirationHours,
-                "state" to glanceRequest.state,
-                "uid" to (user?.uid ?: ""),
-                "createdAt" to glanceRequest.createdAt
-            )
-            firestore.collection("campus_requests").add(reqMap)
-        } catch (_: Exception) {}
+        binding.btnPublishRequest.isEnabled = false
+        binding.btnPublishRequest.text = "Publishing..."
 
-        Toast.makeText(
-            this,
-            "Request for \"$itemName\" broadcasted to Glance feed!",
-            Toast.LENGTH_SHORT
-        ).show()
+        CampusRequestRepository.createRequest(glanceRequest) { success, createdRequest, errorMsg ->
+            if (isFinishing || isDestroyed) return@createRequest
+            if (success && createdRequest != null) {
+                Toast.makeText(
+                    this,
+                    "Request for \"$itemName\" broadcasted to Glance feed!",
+                    Toast.LENGTH_SHORT
+                ).show()
 
-        val resultIntent = Intent().apply {
-            putExtra("EXTRA_REQ_ID", glanceRequest.id)
-            putExtra("EXTRA_REQ_NAME", glanceRequest.name)
-            putExtra("EXTRA_REQ_ITEM", glanceRequest.item)
-            putExtra("EXTRA_REQ_LOCATION", glanceRequest.location)
-            putExtra("EXTRA_REQ_NEEDED_BY", glanceRequest.neededBy)
-            putExtra("EXTRA_REQ_AVATAR", glanceRequest.avatarLetter)
-            putExtra("EXTRA_REQ_DESC", glanceRequest.description)
-            putExtra("EXTRA_REQ_QTY", glanceRequest.quantity)
-            putExtra("EXTRA_REQ_EXP", glanceRequest.expirationHours)
-            putExtra("EXTRA_REQ_STATE", glanceRequest.state)
+                val resultIntent = Intent().apply {
+                    putExtra("EXTRA_REQ_ID", createdRequest.id)
+                    putExtra("EXTRA_REQ_NAME", createdRequest.name)
+                    putExtra("EXTRA_REQ_ITEM", createdRequest.item)
+                    putExtra("EXTRA_REQ_LOCATION", createdRequest.location)
+                    putExtra("EXTRA_REQ_NEEDED_BY", createdRequest.neededBy)
+                    putExtra("EXTRA_REQ_AVATAR", createdRequest.avatarLetter)
+                    putExtra("EXTRA_REQ_DESC", createdRequest.description)
+                    putExtra("EXTRA_REQ_QTY", createdRequest.quantity)
+                    putExtra("EXTRA_REQ_EXP", createdRequest.expirationHours)
+                    putExtra("EXTRA_REQ_STATE", createdRequest.state)
+                    putExtra("EXTRA_REQ_CREATED_AT", createdRequest.createdAt)
+                }
+                setResult(Activity.RESULT_OK, resultIntent)
+                finish()
+            } else {
+                binding.btnPublishRequest.isEnabled = true
+                binding.btnPublishRequest.text = "Publish Request"
+                Toast.makeText(
+                    this,
+                    errorMsg ?: "Failed to broadcast request. Please try again.",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
         }
-        setResult(Activity.RESULT_OK, resultIntent)
-        finish()
     }
 }
