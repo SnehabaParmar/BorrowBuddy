@@ -368,4 +368,145 @@ class ItemRepositoryTest {
         )
         assertEquals("", item3.primaryImageUrl)
     }
+
+    @Test
+    fun testCampusItemToMap_preservesPublicIdAlignmentWhenInvalidUrlFiltered() {
+        val item = CampusItem(
+            id = "aligned_item_write",
+            title = "Tripod",
+            imageUris = listOf(
+                "content://local/invalid_0",
+                "https://res.cloudinary.com/t2nvzeyq/image/upload/v2/valid_1.jpg",
+                "file:///local/invalid_2",
+                "https://res.cloudinary.com/t2nvzeyq/image/upload/v3/valid_3.jpg"
+            ),
+            imagePublicIds = listOf("pid_0", "pid_1", "pid_2", "pid_3")
+        )
+
+        val map = ItemRepository.campusItemToMap(item)
+        @Suppress("UNCHECKED_CAST")
+        val savedUris = map["imageUris"] as List<String>
+        @Suppress("UNCHECKED_CAST")
+        val savedPids = map["imagePublicIds"] as List<String>
+
+        assertEquals(
+            listOf(
+                "https://res.cloudinary.com/t2nvzeyq/image/upload/v2/valid_1.jpg",
+                "https://res.cloudinary.com/t2nvzeyq/image/upload/v3/valid_3.jpg"
+            ),
+            savedUris
+        )
+        assertEquals(listOf("pid_1", "pid_3"), savedPids)
+    }
+
+    @Test
+    fun testMapToCampusItem_preservesPublicIdAlignmentAndTimestampTypes() {
+        val ts = com.google.firebase.Timestamp(1700000123L, 0)
+        val data = hashMapOf<String, Any>(
+            "title" to "Scientific Calculator",
+            "imageUris" to listOf(
+                "http://insecure/0.jpg",
+                "https://res.cloudinary.com/t2nvzeyq/image/upload/v1/good_1.jpg"
+            ),
+            "imagePublicIds" to listOf("pid_0", "pid_good_1"),
+            "createdAt" to ts,
+            "updatedAt" to java.util.Date(1700000999000L)
+        )
+
+        val item = ItemRepository.mapToCampusItem("doc_ts_1", data)
+        assertNotNull(item)
+        assertEquals(
+            listOf("https://res.cloudinary.com/t2nvzeyq/image/upload/v1/good_1.jpg"),
+            item?.imageUris
+        )
+        assertEquals(listOf("pid_good_1"), item?.imagePublicIds)
+        assertEquals(1700000123000L, item?.createdAt)
+        assertEquals(1700000999000L, item?.updatedAt)
+    }
+
+    @Test
+    fun testNormalizeFeedItems_deduplicatesAndOrdersByCreatedAtDesc() {
+        val older = CampusItem(id = "a", title = "Older", createdAt = 1000L)
+        val newer = CampusItem(id = "b", title = "Newer", createdAt = 3000L)
+        val duplicateOlder = CampusItem(id = "a", title = "Older Duplicate", createdAt = 1000L)
+        val middle = CampusItem(id = "c", title = "Middle", createdAt = 2000L)
+        val blankId = CampusItem(id = " ", title = "Invalid Blank ID", createdAt = 9999L)
+
+        val normalized = ItemRepository.normalizeFeedItems(
+            listOf(older, newer, duplicateOlder, middle, blankId)
+        )
+
+        assertEquals(listOf("b", "c", "a"), normalized.map { it.id })
+        assertEquals("Older", normalized[2].title)
+    }
+
+    @Test
+    fun testSharedFeedObservation_reusesSingleListenerAndPropagatesErrors() {
+        ItemRepository.clearSession()
+        var attachCount = 0
+        var detachCount = 0
+        var emitItems: ((List<CampusItem>) -> Unit)? = null
+        var emitError: ((Exception) -> Unit)? = null
+
+        val fakeBackend = object : ItemRepository.SharedFeedBackend {
+            override fun attachAllItemsListener(
+                onItems: (List<CampusItem>) -> Unit,
+                onError: (Exception) -> Unit
+            ): com.google.firebase.firestore.ListenerRegistration {
+                attachCount++
+                emitItems = onItems
+                emitError = onError
+                return com.google.firebase.firestore.ListenerRegistration { detachCount++ }
+            }
+        }
+
+        val homeStates = mutableListOf<ItemRepository.FeedState>()
+        val exploreStates = mutableListOf<ItemRepository.FeedState>()
+
+        val regHome = ItemRepository.observeAllItemsForTesting({ homeStates.add(it) }, fakeBackend)
+        val regExplore = ItemRepository.observeAllItemsForTesting({ exploreStates.add(it) }, fakeBackend)
+
+        try {
+            assertEquals("Home and Explore must share a single Firestore listener", 1, attachCount)
+            assertEquals(2, ItemRepository.getActiveObserverCountForTesting())
+            assertTrue(homeStates.last().isLoading)
+
+            val itemOld = CampusItem(id = "i1", title = "Old Item", createdAt = 100L)
+            val itemNew = CampusItem(id = "i2", title = "New Item", createdAt = 500L)
+            emitItems?.invoke(listOf(itemOld, itemNew, itemOld))
+
+            assertFalse(homeStates.last().isLoading)
+            assertNull(homeStates.last().error)
+            assertEquals(listOf("i2", "i1"), homeStates.last().items.map { it.id })
+            assertEquals(homeStates.last().items, exploreStates.last().items)
+
+            // Simulate Firestore failure -> error propagated without wiping cached items or injecting mocks
+            emitError?.invoke(IllegalStateException("Network offline"))
+            assertEquals("Network offline", homeStates.last().error?.message)
+            assertEquals(listOf("i2", "i1"), homeStates.last().items.map { it.id })
+
+            // Detaching one observer keeps shared listener active; detaching last observer removes it
+            regHome.remove()
+            assertEquals(0, detachCount)
+            regExplore.remove()
+            assertEquals(1, detachCount)
+            assertEquals(0, ItemRepository.getActiveObserverCountForTesting())
+
+            // Re-attach and verify clearSession() detaches active listener immediately on logout
+            val regAfterLogout = ItemRepository.observeAllItemsForTesting({ homeStates.add(it) }, fakeBackend)
+            assertEquals(2, attachCount)
+            emitItems?.invoke(listOf(itemNew))
+            assertEquals(listOf("i2"), homeStates.last().items.map { it.id })
+
+            ItemRepository.clearSession()
+            assertEquals(2, detachCount)
+            assertTrue(homeStates.last().items.isEmpty())
+            assertNull(homeStates.last().error)
+            regAfterLogout.remove()
+        } finally {
+            regHome.remove()
+            regExplore.remove()
+            ItemRepository.clearSession()
+        }
+    }
 }

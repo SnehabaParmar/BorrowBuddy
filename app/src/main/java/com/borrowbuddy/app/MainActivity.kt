@@ -9,6 +9,8 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.fragment.app.Fragment
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.lifecycleScope
 import com.borrowbuddy.app.databinding.ActivityMainBinding
 import com.borrowbuddy.app.model.CampusItem
 import com.borrowbuddy.app.model.GlanceRequest
@@ -17,11 +19,25 @@ import com.borrowbuddy.app.ui.ExchangesFragment
 import com.borrowbuddy.app.ui.ExploreFragment
 import com.borrowbuddy.app.ui.HomeFragment
 import com.borrowbuddy.app.ui.ProfileFragment
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 
 class MainActivity : AppCompatActivity() {
 
     private lateinit var binding: ActivityMainBinding
     private var homeFragment: HomeFragment? = null
+    private var exploreFragment: ExploreFragment? = null
+    private var exchangesFragment: ExchangesFragment? = null
+    private var profileFragment: ProfileFragment? = null
+    private var activeTabTag: String = HOME_TAG
+
+    companion object {
+        private const val HOME_TAG = "HOME_TAG"
+        private const val EXPLORE_TAG = "EXPLORE_TAG"
+        private const val EXCHANGES_TAG = "EXCHANGES_TAG"
+        private const val PROFILE_TAG = "PROFILE_TAG"
+        private const val STATE_ACTIVE_TAB_TAG = "STATE_ACTIVE_TAB_TAG"
+    }
 
     private val listItemLauncher =
         registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
@@ -37,7 +53,7 @@ class MainActivity : AppCompatActivity() {
                 // Switch to Home tab to show new listing
                 binding.curvedBottomNav.selectTab(0)
                 if (newItem != null) {
-                    val currentHome = (supportFragmentManager.findFragmentById(R.id.fragmentContainer) as? HomeFragment)
+                    val currentHome = (supportFragmentManager.findFragmentByTag(HOME_TAG) as? HomeFragment)
                         ?: homeFragment
                     currentHome?.addNewItem(newItem)
                 }
@@ -48,6 +64,8 @@ class MainActivity : AppCompatActivity() {
         registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
             if (result.resultCode == Activity.RESULT_OK) {
                 val data = result.data ?: return@registerForActivityResult
+                val reqId = data.getStringExtra("EXTRA_REQ_ID")?.takeIf { it.isNotBlank() }
+                    ?: ("req_" + System.currentTimeMillis())
                 val item = data.getStringExtra("EXTRA_REQ_ITEM") ?: return@registerForActivityResult
                 val location = data.getStringExtra("EXTRA_REQ_LOCATION") ?: "College Library"
                 val name = data.getStringExtra("EXTRA_REQ_NAME") ?: "Harsh"
@@ -56,11 +74,12 @@ class MainActivity : AppCompatActivity() {
                 val desc = data.getStringExtra("EXTRA_REQ_DESC").orEmpty()
                 val qty = data.getIntExtra("EXTRA_REQ_QTY", 1)
                 val exp = data.getIntExtra("EXTRA_REQ_EXP", 24)
+                val createdAt = data.getLongExtra("EXTRA_REQ_CREATED_AT", System.currentTimeMillis())
 
-                val currentUid = com.google.firebase.auth.FirebaseAuth.getInstance().currentUser?.uid ?: "user_current"
+                val currentUid = com.google.firebase.auth.FirebaseAuth.getInstance().currentUser?.uid ?: ""
 
                 val newReq = GlanceRequest(
-                    id = "req_" + System.currentTimeMillis(),
+                    id = reqId,
                     name = name,
                     location = location,
                     item = item,
@@ -70,11 +89,12 @@ class MainActivity : AppCompatActivity() {
                     quantity = qty,
                     expirationHours = exp,
                     state = "ACTIVE",
+                    createdAt = createdAt,
                     requesterUid = currentUid
                 )
 
                 binding.curvedBottomNav.selectTab(0)
-                val currentHome = (supportFragmentManager.findFragmentById(R.id.fragmentContainer) as? HomeFragment)
+                val currentHome = (supportFragmentManager.findFragmentByTag(HOME_TAG) as? HomeFragment)
                     ?: homeFragment
                 currentHome?.addCampusRequest(newReq)
             }
@@ -84,12 +104,15 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
 
-        // Reliable startup profile synchronization & local photo initialization
-        val startupUid = try { com.google.firebase.auth.FirebaseAuth.getInstance().currentUser?.uid } catch (_: Exception) { null }
-        com.borrowbuddy.app.model.StudentProfileRepository.initLocalPhoto(applicationContext, startupUid)
-        com.borrowbuddy.app.model.StudentProfileRepository.syncWithFirebase(
-            com.google.firebase.auth.FirebaseAuth.getInstance().currentUser
-        )
+        // Reliable startup profile synchronization off critical UI thread for disk checks
+        val currentUser = try { com.google.firebase.auth.FirebaseAuth.getInstance().currentUser } catch (_: Exception) { null }
+        val startupUid = currentUser?.uid
+        lifecycleScope.launch(Dispatchers.IO) {
+            com.borrowbuddy.app.model.StudentProfileRepository.initLocalPhoto(applicationContext, startupUid)
+        }
+        com.borrowbuddy.app.model.StudentProfileRepository.syncWithFirebase(currentUser)
+        com.borrowbuddy.app.model.ExchangeRepository.startListening()
+        com.borrowbuddy.app.model.NotificationRepository.startListening()
 
         binding = ActivityMainBinding.inflate(layoutInflater)
         setContentView(binding.root)
@@ -117,16 +140,27 @@ class MainActivity : AppCompatActivity() {
         if (savedInstanceState == null) {
             val initialHome = HomeFragment()
             homeFragment = initialHome
+            activeTabTag = HOME_TAG
             supportFragmentManager.beginTransaction()
-                .replace(R.id.fragmentContainer, initialHome, "HOME_TAG")
+                .add(R.id.fragmentContainer, initialHome, HOME_TAG)
+                .setMaxLifecycle(initialHome, Lifecycle.State.RESUMED)
                 .commit()
             val initialTab = intent.getIntExtra("EXTRA_NAVIGATE_TAB", -1)
             if (initialTab >= 0) {
                 navigateToTab(initialTab)
             }
         } else {
-            homeFragment = supportFragmentManager.findFragmentByTag("HOME_TAG") as? HomeFragment
+            homeFragment = supportFragmentManager.findFragmentByTag(HOME_TAG) as? HomeFragment
+            exploreFragment = supportFragmentManager.findFragmentByTag(EXPLORE_TAG) as? ExploreFragment
+            exchangesFragment = supportFragmentManager.findFragmentByTag(EXCHANGES_TAG) as? ExchangesFragment
+            profileFragment = supportFragmentManager.findFragmentByTag(PROFILE_TAG) as? ProfileFragment
+            activeTabTag = savedInstanceState.getString(STATE_ACTIVE_TAB_TAG) ?: HOME_TAG
         }
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putString(STATE_ACTIVE_TAB_TAG, activeTabTag)
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -142,17 +176,28 @@ class MainActivity : AppCompatActivity() {
         binding.curvedBottomNav.setOnTabSelectedListener { index ->
             when (index) {
                 0 -> {
-                    val frag = homeFragment ?: HomeFragment().also { homeFragment = it }
-                    switchFragment(frag, "HOME_TAG")
+                    val frag = homeFragment
+                        ?: (supportFragmentManager.findFragmentByTag(HOME_TAG) as? HomeFragment)
+                        ?: HomeFragment().also { homeFragment = it }
+                    switchFragment(frag, HOME_TAG)
                 }
                 1 -> {
-                    switchFragment(ExploreFragment(), "EXPLORE_TAG")
+                    val frag = exploreFragment
+                        ?: (supportFragmentManager.findFragmentByTag(EXPLORE_TAG) as? ExploreFragment)
+                        ?: ExploreFragment().also { exploreFragment = it }
+                    switchFragment(frag, EXPLORE_TAG)
                 }
                 3 -> {
-                    switchFragment(ExchangesFragment(), "EXCHANGES_TAG")
+                    val frag = exchangesFragment
+                        ?: (supportFragmentManager.findFragmentByTag(EXCHANGES_TAG) as? ExchangesFragment)
+                        ?: ExchangesFragment().also { exchangesFragment = it }
+                    switchFragment(frag, EXCHANGES_TAG)
                 }
                 4 -> {
-                    switchFragment(ProfileFragment(), "PROFILE_TAG")
+                    val frag = profileFragment
+                        ?: (supportFragmentManager.findFragmentByTag(PROFILE_TAG) as? ProfileFragment)
+                        ?: ProfileFragment().also { profileFragment = it }
+                    switchFragment(frag, PROFILE_TAG)
                 }
             }
         }
@@ -176,10 +221,33 @@ class MainActivity : AppCompatActivity() {
         binding.curvedBottomNav.selectTab(index)
     }
 
-    private fun switchFragment(fragment: Fragment, tag: String) {
-        supportFragmentManager.beginTransaction()
-            .setCustomAnimations(android.R.anim.fade_in, android.R.anim.fade_out)
-            .replace(R.id.fragmentContainer, fragment, tag)
-            .commit()
+    private fun switchFragment(target: Fragment, tag: String) {
+        if (activeTabTag == tag && target.isAdded && !target.isHidden) return
+
+        val transaction = supportFragmentManager.beginTransaction()
+            .setReorderingAllowed(true)
+
+        // Hide currently visible fragments without destroying their view hierarchies
+        listOf(HOME_TAG, EXPLORE_TAG, EXCHANGES_TAG, PROFILE_TAG).forEach { existingTag ->
+            if (existingTag != tag) {
+                supportFragmentManager.findFragmentByTag(existingTag)?.let { existing ->
+                    if (!existing.isHidden) {
+                        transaction.hide(existing)
+                    }
+                    if (existing.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
+                        transaction.setMaxLifecycle(existing, Lifecycle.State.STARTED)
+                    }
+                }
+            }
+        }
+
+        if (target.isAdded) {
+            transaction.show(target)
+        } else {
+            transaction.add(R.id.fragmentContainer, target, tag)
+        }
+        transaction.setMaxLifecycle(target, Lifecycle.State.RESUMED)
+        activeTabTag = tag
+        transaction.commit()
     }
 }

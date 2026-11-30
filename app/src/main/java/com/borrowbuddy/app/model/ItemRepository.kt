@@ -1,25 +1,66 @@
 package com.borrowbuddy.app.model
 
+import com.google.firebase.Timestamp
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.firestore.DocumentSnapshot
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.ListenerRegistration
 import com.google.firebase.firestore.Query
 import com.google.firebase.firestore.SetOptions
+import java.util.Date
+import java.util.concurrent.CopyOnWriteArrayList
 
 /**
  * Central repository managing BorrowBuddy Item Listings in Cloud Firestore.
  *
  * DATA ARCHITECTURE & RULES:
  * 1. Single collection: `items/{itemId}` where Firestore document ID strictly equals `CampusItem.id`.
- * 2. Listing photos are stored locally on-device via [com.borrowbuddy.app.util.ItemPhotoHelper].
- *    Firestore `imageUri` remains empty string `""` to eliminate Firebase Storage / Blaze plan billing requirements.
+ * 2. Listing photos are hosted on Cloudinary via HTTPS (`imageUri`, `imageUris`, `imagePublicIds`),
+ *    with local fallback handled by [com.borrowbuddy.app.util.ItemPhotoHelper].
  * 3. UID validation: users may only create, update or delete items matching their authenticated UID.
- * 4. Resilient serialization / deserialization with fallback defaults for all 20 CampusItem fields.
+ * 4. Resilient serialization / deserialization with fallback defaults for all CampusItem fields.
+ * 5. Shared reference-counted Firestore feed observation for Home and Explore.
  */
 object ItemRepository {
 
     const val COLLECTION_ITEMS = "items"
+
+    data class FeedState(
+        val items: List<CampusItem> = emptyList(),
+        val isLoading: Boolean = false,
+        val error: Exception? = null
+    )
+
+    internal interface SharedFeedBackend {
+        fun attachAllItemsListener(
+            onItems: (List<CampusItem>) -> Unit,
+            onError: (Exception) -> Unit
+        ): ListenerRegistration?
+    }
+
+    private val feedLock = Any()
+    private val feedObservers = CopyOnWriteArrayList<(FeedState) -> Unit>()
+
+    @Volatile
+    private var sharedFeedState = FeedState()
+
+    @Volatile
+    private var sharedFeedRegistration: ListenerRegistration? = null
+
+    @Volatile
+    private var hasReceivedSnapshot = false
+
+    private val defaultSharedFeedBackend = object : SharedFeedBackend {
+        override fun attachAllItemsListener(
+            onItems: (List<CampusItem>) -> Unit,
+            onError: (Exception) -> Unit
+        ): ListenerRegistration? {
+            return listenAllItems(
+                onUpdate = onItems,
+                onError = onError
+            )
+        }
+    }
 
     // Safe lazy accessors to prevent crashes during JVM unit testing where Firebase is uninitialized
     private val firestore: FirebaseFirestore?
@@ -43,20 +84,37 @@ object ItemRepository {
      * Enforces a maximum of 3 images per listing.
      */
     fun campusItemToMap(item: CampusItem): Map<String, Any> {
-        // Enforce maximum 3 remote HTTPS image URLs
-        val validRemoteUris = item.imageUris
-            .filter { it.startsWith("https://", ignoreCase = true) }
-            .take(3)
+        // Pair each valid remote HTTPS URL with its corresponding public ID (max 3)
+        val pairedImages = mutableListOf<Pair<String, String?>>()
+        for ((index, rawUrl) in item.imageUris.withIndex()) {
+            val trimmedUrl = rawUrl.trim()
+            if (trimmedUrl.startsWith("https://", ignoreCase = true)) {
+                val matchedPid = item.imagePublicIds.getOrNull(index)?.trim()?.takeIf { it.isNotEmpty() }
+                pairedImages.add(trimmedUrl to matchedPid)
+                if (pairedImages.size == 3) break
+            }
+        }
+
+        val validRemoteUris = pairedImages.map { it.first }
 
         // Primary URL for compatibility with single-image consumers
         val primaryRemoteUri = when {
             validRemoteUris.isNotEmpty() -> validRemoteUris.first()
-            item.imageUri.startsWith("https://", ignoreCase = true) -> item.imageUri
+            item.imageUri.trim().startsWith("https://", ignoreCase = true) -> item.imageUri.trim()
             else -> ""
         }
 
-        // Public IDs corresponding to valid remote URLs (max 3)
-        val validPublicIds = item.imagePublicIds.take(validRemoteUris.size)
+        // Public IDs aligned to surviving valid remote URLs (max 3)
+        val validPublicIds = if (pairedImages.isNotEmpty()) {
+            val nonNullPids = pairedImages.mapNotNull { it.second }
+            if (nonNullPids.size == validRemoteUris.size) {
+                nonNullPids
+            } else {
+                pairedImages.map { it.second.orEmpty() }.dropLastWhile { it.isEmpty() }
+            }
+        } else {
+            emptyList()
+        }
 
         return hashMapOf(
             "title" to item.title,
@@ -84,6 +142,28 @@ object ItemRepository {
     }
 
     /**
+     * Parses Firestore numeric, [Timestamp], or [Date] fields into epoch milliseconds.
+     */
+    internal fun parseTimestampMillis(rawValue: Any?): Long? {
+        return when (rawValue) {
+            is Number -> rawValue.toLong()
+            is Timestamp -> rawValue.toDate().time
+            is Date -> rawValue.time
+            else -> null
+        }
+    }
+
+    /**
+     * Deduplicates items by document ID and orders newest-first by [CampusItem.createdAt].
+     */
+    fun normalizeFeedItems(items: List<CampusItem>): List<CampusItem> {
+        return items
+            .filter { it.id.isNotBlank() }
+            .distinctBy { it.id }
+            .sortedByDescending { it.createdAt }
+    }
+
+    /**
      * Deserializes a raw Map and document ID into a valid [CampusItem].
      * Provides strict defaults for any missing or null fields. Returns null if title is blank.
      * Fully compatible with legacy documents containing only single `imageUri`.
@@ -103,32 +183,45 @@ object ItemRepository {
         val ownerUid = (data["ownerUid"] as? String).orEmpty()
         val rating = (data["rating"] as? String)?.ifBlank { "★ 5.0" } ?: "★ 5.0"
 
-        // Deserialization & validation of image fields (HTTPS only, max 3)
+        // Deserialization & aligned validation of image fields (HTTPS only, max 3)
         val rawImageUri = (data["imageUri"] as? String).orEmpty().trim()
         val sanitizedLegacyUri = if (rawImageUri.startsWith("https://", ignoreCase = true)) rawImageUri else ""
 
-        @Suppress("UNCHECKED_CAST")
-        val rawImageUris = (data["imageUris"] as? List<*>)
-            ?.mapNotNull { it as? String }
-            ?.map { it.trim() }
-            ?.filter { it.startsWith("https://", ignoreCase = true) }
-            ?.take(3)
-            .orEmpty()
-
-        @Suppress("UNCHECKED_CAST")
-        val rawPublicIds = (data["imagePublicIds"] as? List<*>)
-            ?.mapNotNull { it as? String }
-            ?.map { it.trim() }
-            ?.take(3)
-            .orEmpty()
+        val rawImageUriList = data["imageUris"] as? List<*>
+        val rawPublicIdList = data["imagePublicIds"] as? List<*>
+        val pairedImages = mutableListOf<Pair<String, String?>>()
+        if (rawImageUriList != null) {
+            for ((index, entry) in rawImageUriList.withIndex()) {
+                val trimmedUrl = (entry as? String)?.trim().orEmpty()
+                if (trimmedUrl.startsWith("https://", ignoreCase = true)) {
+                    val matchedPid = (rawPublicIdList?.getOrNull(index) as? String)?.trim()?.takeIf { it.isNotEmpty() }
+                    pairedImages.add(trimmedUrl to matchedPid)
+                    if (pairedImages.size == 3) break
+                }
+            }
+        }
 
         // Fallback: If imageUris list is empty but legacy imageUri is a valid HTTPS URL, promote it to imageUris
-        val finalImageUris = if (rawImageUris.isNotEmpty()) {
-            rawImageUris
+        val finalImageUris = if (pairedImages.isNotEmpty()) {
+            pairedImages.map { it.first }
         } else if (sanitizedLegacyUri.isNotEmpty()) {
             listOf(sanitizedLegacyUri)
         } else {
             emptyList()
+        }
+
+        val finalPublicIds = if (pairedImages.isNotEmpty()) {
+            val nonNullPids = pairedImages.mapNotNull { it.second }
+            if (nonNullPids.size == finalImageUris.size) {
+                nonNullPids
+            } else {
+                pairedImages.map { it.second.orEmpty() }.dropLastWhile { it.isEmpty() }
+            }
+        } else {
+            rawPublicIdList
+                ?.mapNotNull { (it as? String)?.trim()?.takeIf { pid -> pid.isNotEmpty() } }
+                ?.take(finalImageUris.size)
+                .orEmpty()
         }
 
         val finalPrimaryImageUri = finalImageUris.firstOrNull() ?: sanitizedLegacyUri
@@ -140,8 +233,8 @@ object ItemRepository {
         val completedLends = (data["completedLends"] as? Number)?.toInt() ?: 0
         val ownerCourse = (data["ownerCourse"] as? String)?.ifBlank { "IMSc.IT Sem 4" } ?: "IMSc.IT Sem 4"
         val isAvailable = (data["isAvailable"] as? Boolean) ?: true
-        val createdAt = (data["createdAt"] as? Number)?.toLong() ?: System.currentTimeMillis()
-        val updatedAt = (data["updatedAt"] as? Number)?.toLong() ?: createdAt
+        val createdAt = parseTimestampMillis(data["createdAt"]) ?: 0L
+        val updatedAt = parseTimestampMillis(data["updatedAt"]) ?: createdAt
 
         return CampusItem(
             id = id,
@@ -156,7 +249,7 @@ object ItemRepository {
             rating = rating,
             imageUri = finalPrimaryImageUri,
             imageUris = finalImageUris,
-            imagePublicIds = rawPublicIds,
+            imagePublicIds = finalPublicIds,
             drawableRes = 0,
             department = department,
             condition = condition,
@@ -268,7 +361,7 @@ object ItemRepository {
             .whereEqualTo("ownerUid", ownerUid)
             .get()
             .addOnSuccessListener { snapshot ->
-                val items = snapshot.documents.mapNotNull { docToCampusItem(it) }
+                val items = normalizeFeedItems(snapshot.documents.mapNotNull { docToCampusItem(it) })
                 onComplete(items, null)
             }
             .addOnFailureListener { e ->
@@ -290,7 +383,7 @@ object ItemRepository {
             .orderBy("createdAt", Query.Direction.DESCENDING)
             .get()
             .addOnSuccessListener { snapshot ->
-                val items = snapshot.documents.mapNotNull { docToCampusItem(it) }
+                val items = normalizeFeedItems(snapshot.documents.mapNotNull { docToCampusItem(it) })
                 onComplete(items, null)
             }
             .addOnFailureListener { e ->
@@ -301,17 +394,30 @@ object ItemRepository {
     /**
      * Realtime listener for all items in the Firestore `items` collection.
      */
-    fun listenAllItems(onUpdate: (List<CampusItem>) -> Unit): ListenerRegistration? {
-        val fs = firestore ?: return null
+    @JvmOverloads
+    fun listenAllItems(
+        onUpdate: (List<CampusItem>) -> Unit,
+        onError: ((Exception) -> Unit)? = null
+    ): ListenerRegistration? {
+        val fs = firestore
+        if (fs == null) {
+            onError?.invoke(IllegalStateException("Firestore unavailable"))
+            return null
+        }
         return try {
             fs.collection(COLLECTION_ITEMS)
                 .orderBy("createdAt", Query.Direction.DESCENDING)
                 .addSnapshotListener { snapshot, error ->
-                    if (error != null || snapshot == null) return@addSnapshotListener
-                    val items = snapshot.documents.mapNotNull { docToCampusItem(it) }
+                    if (error != null) {
+                        onError?.invoke(error)
+                        return@addSnapshotListener
+                    }
+                    if (snapshot == null) return@addSnapshotListener
+                    val items = normalizeFeedItems(snapshot.documents.mapNotNull { docToCampusItem(it) })
                     onUpdate(items)
                 }
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            onError?.invoke(e)
             null
         }
     }
@@ -319,19 +425,156 @@ object ItemRepository {
     /**
      * Realtime listener for items published by a specific owner UID.
      */
-    fun listenItemsByOwner(ownerUid: String, onUpdate: (List<CampusItem>) -> Unit): ListenerRegistration? {
+    @JvmOverloads
+    fun listenItemsByOwner(
+        ownerUid: String,
+        onUpdate: (List<CampusItem>) -> Unit,
+        onError: ((Exception) -> Unit)? = null
+    ): ListenerRegistration? {
         if (ownerUid.isBlank()) return null
-        val fs = firestore ?: return null
+        val fs = firestore
+        if (fs == null) {
+            onError?.invoke(IllegalStateException("Firestore unavailable"))
+            return null
+        }
         return try {
             fs.collection(COLLECTION_ITEMS)
                 .whereEqualTo("ownerUid", ownerUid)
                 .addSnapshotListener { snapshot, error ->
-                    if (error != null || snapshot == null) return@addSnapshotListener
-                    val items = snapshot.documents.mapNotNull { docToCampusItem(it) }
+                    if (error != null) {
+                        onError?.invoke(error)
+                        return@addSnapshotListener
+                    }
+                    if (snapshot == null) return@addSnapshotListener
+                    val items = normalizeFeedItems(snapshot.documents.mapNotNull { docToCampusItem(it) })
                     onUpdate(items)
                 }
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            onError?.invoke(e)
             null
+        }
+    }
+
+    /**
+     * Observes the shared Firestore campus feed using a single reference-counted listener.
+     * Both Home and Explore can subscribe without opening duplicate Firestore listeners.
+     */
+    fun observeAllItems(observer: (FeedState) -> Unit): ListenerRegistration {
+        return observeAllItemsInternal(observer, defaultSharedFeedBackend)
+    }
+
+    /**
+     * Forces re-attachment of the shared feed listener (e.g., after user taps Retry on error).
+     */
+    fun refreshSharedFeed() {
+        refreshSharedFeedInternal(defaultSharedFeedBackend)
+    }
+
+    /**
+     * Clears cached shared feed state and detaches the active Firestore listener (for logout/account switch).
+     */
+    fun clearSession() {
+        synchronized(feedLock) {
+            sharedFeedRegistration?.remove()
+            sharedFeedRegistration = null
+            hasReceivedSnapshot = false
+            sharedFeedState = FeedState()
+        }
+        feedObservers.forEach { it.invoke(sharedFeedState) }
+    }
+
+    internal fun observeAllItemsForTesting(
+        observer: (FeedState) -> Unit,
+        backend: SharedFeedBackend
+    ): ListenerRegistration = observeAllItemsInternal(observer, backend)
+
+    internal fun refreshSharedFeedForTesting(backend: SharedFeedBackend) {
+        refreshSharedFeedInternal(backend)
+    }
+
+    internal fun getActiveObserverCountForTesting(): Int = feedObservers.size
+
+    private fun observeAllItemsInternal(
+        observer: (FeedState) -> Unit,
+        backend: SharedFeedBackend
+    ): ListenerRegistration {
+        val initialState: FeedState
+        synchronized(feedLock) {
+            if (!feedObservers.contains(observer)) {
+                feedObservers.add(observer)
+            }
+            if (sharedFeedRegistration == null) {
+                startSharedListenerLocked(backend)
+            }
+            initialState = sharedFeedState
+        }
+        observer.invoke(initialState)
+
+        return ListenerRegistration {
+            synchronized(feedLock) {
+                feedObservers.remove(observer)
+                if (feedObservers.isEmpty()) {
+                    sharedFeedRegistration?.remove()
+                    sharedFeedRegistration = null
+                }
+            }
+        }
+    }
+
+    private fun refreshSharedFeedInternal(backend: SharedFeedBackend) {
+        val stateToEmit: FeedState
+        synchronized(feedLock) {
+            sharedFeedRegistration?.remove()
+            sharedFeedRegistration = null
+            if (feedObservers.isNotEmpty()) {
+                startSharedListenerLocked(backend)
+            } else {
+                sharedFeedState = sharedFeedState.copy(isLoading = false, error = null)
+            }
+            stateToEmit = sharedFeedState
+        }
+        feedObservers.forEach { it.invoke(stateToEmit) }
+    }
+
+    private fun startSharedListenerLocked(backend: SharedFeedBackend) {
+        sharedFeedState = sharedFeedState.copy(
+            isLoading = !hasReceivedSnapshot,
+            error = null
+        )
+        val reg = backend.attachAllItemsListener(
+            onItems = { remoteItems ->
+                val normalized = normalizeFeedItems(remoteItems)
+                val nextState: FeedState
+                synchronized(feedLock) {
+                    hasReceivedSnapshot = true
+                    nextState = FeedState(
+                        items = normalized,
+                        isLoading = false,
+                        error = null
+                    )
+                    sharedFeedState = nextState
+                }
+                feedObservers.forEach { it.invoke(nextState) }
+            },
+            onError = { e ->
+                val nextState: FeedState
+                synchronized(feedLock) {
+                    nextState = sharedFeedState.copy(
+                        isLoading = false,
+                        error = e
+                    )
+                    sharedFeedState = nextState
+                }
+                feedObservers.forEach { it.invoke(nextState) }
+            }
+        )
+        if (reg == null && sharedFeedState.error == null && !hasReceivedSnapshot) {
+            sharedFeedState = sharedFeedState.copy(
+                isLoading = false,
+                error = IllegalStateException("Firestore unavailable")
+            )
+        } else {
+            sharedFeedRegistration = reg
         }
     }
 

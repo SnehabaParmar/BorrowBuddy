@@ -761,7 +761,34 @@
             tools:itemCount="4"
             tools:listitem="@layout/item_campus_card" />
 
-        <!-- Empty State View -->
+        <!-- Loading State View -->
+        <LinearLayout
+            android:id="@+id/layoutLoadingState"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="16dp"
+            android:background="@drawable/bg_card_white"
+            android:gravity="center"
+            android:orientation="vertical"
+            android:padding="24dp"
+            android:visibility="gone">
+
+            <ProgressBar
+                android:layout_width="28dp"
+                android:layout_height="28dp"
+                android:indeterminateTint="@color/brand_blue" />
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="10dp"
+                android:fontFamily="sans-serif-medium"
+                android:text="Loading campus listings..."
+                android:textColor="@color/brand_slate"
+                android:textSize="12.5sp" />
+        </LinearLayout>
+
+        <!-- Empty / Error State View -->
         <LinearLayout
             android:id="@+id/layoutEmptyState"
             android:layout_width="match_parent"
@@ -774,6 +801,7 @@
             android:visibility="gone">
 
             <TextView
+                android:id="@+id/tvEmptyTitle"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:fontFamily="sans-serif-bold"
@@ -782,10 +810,22 @@
                 android:textSize="14sp" />
 
             <TextView
+                android:id="@+id/tvEmptySubtitle"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="4dp"
+                android:fontFamily="sans-serif"
+                android:gravity="center"
+                android:text="Try another search keyword or filter."
+                android:textColor="@color/brand_slate"
+                android:textSize="12sp"
+                android:visibility="gone" />
+
+            <TextView
                 android:id="@+id/btnResetSearch"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:layout_marginTop="6dp"
+                android:layout_marginTop="8dp"
                 android:fontFamily="sans-serif-bold"
                 android:text="Show all items"
                 android:textColor="@color/btn_primary"
