@@ -16,6 +16,7 @@ import com.bumptech.glide.request.RequestListener
 import com.bumptech.glide.request.target.Target
 import java.io.File
 import java.io.FileOutputStream
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Utility helper for central profile avatar management:
@@ -31,6 +32,9 @@ object AvatarHelper {
     private const val AVATAR_FILE_PREFIX = "profile_avatar_"
     private const val AVATAR_FILE_EXT = ".jpg"
     private const val MAX_DIMENSION = 800
+
+    // In-memory cache of UID -> resolved local path (or "" if known absent) to avoid repeated disk stat() on UI thread
+    private val localPathCache = ConcurrentHashMap<String, String>()
 
     /**
      * Resolves the UID-specific profile avatar filename.
@@ -96,9 +100,12 @@ object AvatarHelper {
                 // Show initials while loading begins
                 initialsTextView?.visibility = View.VISIBLE
                 photoImageView?.visibility = View.INVISIBLE
+                val density = try { context.resources.displayMetrics.density } catch (_: Exception) { 1f }
+                val targetPx = (targetSizeDp * density).toInt().coerceAtLeast(64)
 
                 Glide.with(context)
                     .load(photoUri)
+                    .override(targetPx, targetPx)
                     .circleCrop()
                     .diskCacheStrategy(DiskCacheStrategy.ALL)
                     .listener(object : RequestListener<Drawable> {
@@ -128,7 +135,7 @@ object AvatarHelper {
                             isFirstResource: Boolean
                         ): Boolean {
                             photoImageView?.visibility = View.VISIBLE
-                            initialsTextView?.visibility = View.GONE
+                            initialsTextView?.visibility = View.INVISIBLE
                             return false
                         }
                     })
@@ -192,8 +199,11 @@ object AvatarHelper {
                 clearGlide(context, photoImageView)
 
                 try {
+                    val density = try { context.resources.displayMetrics.density } catch (_: Exception) { 1f }
+                    val targetPx = (targetSizeDp * density).toInt().coerceAtLeast(64)
                     Glide.with(context)
                         .load(localFile)
+                        .override(targetPx, targetPx)
                         .circleCrop()
                         .listener(object : RequestListener<Drawable> {
                             override fun onLoadFailed(
@@ -214,7 +224,7 @@ object AvatarHelper {
                                 isFirstResource: Boolean
                             ): Boolean {
                                 photoImageView?.visibility = View.VISIBLE
-                                initialsTextView?.visibility = View.GONE
+                                initialsTextView?.visibility = View.INVISIBLE
                                 return false
                             }
                         })
@@ -254,41 +264,120 @@ object AvatarHelper {
     }
 
     /**
+     * Computes scaled dimensions fitting within [maxDimension] while preserving aspect ratio.
+     */
+    internal fun computeScaledDimensions(srcWidth: Int, srcHeight: Int, maxDimension: Int): Pair<Int, Int> {
+        if (srcWidth <= 0 || srcHeight <= 0 || maxDimension <= 0) return 1 to 1
+        if (srcWidth <= maxDimension && srcHeight <= maxDimension) return srcWidth to srcHeight
+        val ratio = minOf(maxDimension.toFloat() / srcWidth, maxDimension.toFloat() / srcHeight)
+        val targetW = (srcWidth * ratio).toInt().coerceAtLeast(1)
+        val targetH = (srcHeight * ratio).toInt().coerceAtLeast(1)
+        return targetW to targetH
+    }
+
+    private fun scaleBitmapIfNeeded(bitmap: Bitmap, maxDimension: Int): Bitmap {
+        if (bitmap.width <= maxDimension && bitmap.height <= maxDimension) return bitmap
+        val (targetW, targetH) = computeScaledDimensions(bitmap.width, bitmap.height, maxDimension)
+        return Bitmap.createScaledBitmap(bitmap, targetW, targetH, true).also {
+            if (it != bitmap) bitmap.recycle()
+        }
+    }
+
+    /**
+     * Decodes an image URI with bounds/subsampling and scales it within [maxDimension]
+     * to avoid large main-heap allocations on high-megapixel or HEIC photos.
+     */
+    private fun decodeDownsampledBitmapFromUri(
+        context: Context,
+        sourceUri: Uri,
+        maxDimension: Int = MAX_DIMENSION
+    ): Bitmap? {
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P) {
+            try {
+                val source = android.graphics.ImageDecoder.createSource(context.contentResolver, sourceUri)
+                return android.graphics.ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
+                    decoder.allocator = android.graphics.ImageDecoder.ALLOCATOR_SOFTWARE
+                    val srcW = info.size.width
+                    val srcH = info.size.height
+                    if (srcW > 0 && srcH > 0 && (srcW > maxDimension || srcH > maxDimension)) {
+                        val (targetW, targetH) = computeScaledDimensions(srcW, srcH, maxDimension)
+                        decoder.setTargetSize(targetW, targetH)
+                    }
+                }
+            } catch (_: Throwable) {
+                // Fall back to BitmapFactory path below
+            }
+        }
+
+        // Note: BitmapFactory.decodeStream with inJustDecodeBounds = true intentionally returns null;
+        // do not treat the return value as a failure — inspect boundsOptions.outWidth/outHeight instead.
+        val boundsOptions = BitmapFactory.Options().apply {
+            inJustDecodeBounds = true
+        }
+        val firstStream = context.contentResolver.openInputStream(sourceUri) ?: return null
+        firstStream.use { stream ->
+            BitmapFactory.decodeStream(stream, null, boundsOptions)
+        }
+
+        if (boundsOptions.outWidth <= 0 || boundsOptions.outHeight <= 0) {
+            val fallbackStream = context.contentResolver.openInputStream(sourceUri) ?: return null
+            val rawBitmap = fallbackStream.use { stream ->
+                BitmapFactory.decodeStream(stream)
+            } ?: return null
+            return scaleBitmapIfNeeded(rawBitmap, maxDimension)
+        }
+
+        val decodeOptions = BitmapFactory.Options().apply {
+            inSampleSize = calculateInSampleSize(boundsOptions, maxDimension, maxDimension)
+        }
+        val secondStream = context.contentResolver.openInputStream(sourceUri) ?: return null
+        val sampledBitmap = secondStream.use { stream ->
+            BitmapFactory.decodeStream(stream, null, decodeOptions)
+        } ?: return null
+
+        return scaleBitmapIfNeeded(sampledBitmap, maxDimension)
+    }
+
+    /**
      * Reads from a photo picker URI, decodes with downsampling (max 800px), and produces
      * a temporary compressed JPEG file in the application's cache directory ready for Cloudinary upload.
      * Returns null if reading or decoding fails.
      */
     fun prepareUploadFileFromUri(context: Context, sourceUri: Uri): File? {
         return try {
-            val inputStream = context.contentResolver.openInputStream(sourceUri) ?: return null
-            val originalBitmap = BitmapFactory.decodeStream(inputStream)
-            inputStream.close()
-            if (originalBitmap == null) return null
-
-            val scaledBitmap = if (originalBitmap.width > MAX_DIMENSION || originalBitmap.height > MAX_DIMENSION) {
-                val ratio = minOf(
-                    MAX_DIMENSION.toFloat() / originalBitmap.width,
-                    MAX_DIMENSION.toFloat() / originalBitmap.height
-                )
-                val targetW = (originalBitmap.width * ratio).toInt().coerceAtLeast(1)
-                val targetH = (originalBitmap.height * ratio).toInt().coerceAtLeast(1)
-                Bitmap.createScaledBitmap(originalBitmap, targetW, targetH, true).also {
-                    if (it != originalBitmap) originalBitmap.recycle()
-                }
-            } else {
-                originalBitmap
-            }
-
+            val scaledBitmap = decodeDownsampledBitmapFromUri(context, sourceUri, MAX_DIMENSION) ?: return null
             val tempFile = File(context.cacheDir, "upload_avatar_${System.currentTimeMillis()}.jpg")
-            val fos = FileOutputStream(tempFile)
-            scaledBitmap.compress(Bitmap.CompressFormat.JPEG, 90, fos)
-            fos.flush()
-            fos.close()
-            scaledBitmap.recycle()
-
-            tempFile
+            try {
+                FileOutputStream(tempFile).use { fos ->
+                    scaledBitmap.compress(Bitmap.CompressFormat.JPEG, 90, fos)
+                    fos.flush()
+                }
+            } finally {
+                scaledBitmap.recycle()
+            }
+            if (tempFile.exists() && tempFile.length() > 0L) tempFile else null
         } catch (e: Exception) {
             e.printStackTrace()
+            null
+        }
+    }
+
+    /**
+     * Copies an already prepared JPEG file to the UID-scoped internal profile photo location.
+     * Avoids decoding the picker URI a second time after upload succeeds.
+     */
+    fun savePreparedAvatarFile(context: Context, preparedFile: File, uid: String?): String? {
+        val fileName = resolveAvatarFileName(uid) ?: return null
+        val cleanUid = uid?.trim().orEmpty()
+        if (!preparedFile.exists() || preparedFile.length() <= 0L) return null
+        return try {
+            val dir = File(context.filesDir, AVATAR_DIR)
+            if (!dir.exists()) dir.mkdirs()
+            val targetFile = File(dir, fileName)
+            preparedFile.copyTo(targetFile, overwrite = true)
+            localPathCache[cleanUid] = targetFile.absolutePath
+            targetFile.absolutePath
+        } catch (_: Exception) {
             null
         }
     }
@@ -300,33 +389,23 @@ object AvatarHelper {
      */
     fun saveProfilePhotoFromUri(context: Context, sourceUri: Uri, uid: String?): String? {
         val fileName = resolveAvatarFileName(uid) ?: return null
+        val cleanUid = uid?.trim().orEmpty()
         return try {
-            val inputStream = context.contentResolver.openInputStream(sourceUri) ?: return null
-            val originalBitmap = BitmapFactory.decodeStream(inputStream)
-            inputStream.close()
-            if (originalBitmap == null) return null
-
-            val scaledBitmap = if (originalBitmap.width > MAX_DIMENSION || originalBitmap.height > MAX_DIMENSION) {
-                val ratio = minOf(
-                    MAX_DIMENSION.toFloat() / originalBitmap.width,
-                    MAX_DIMENSION.toFloat() / originalBitmap.height
-                )
-                val targetW = (originalBitmap.width * ratio).toInt().coerceAtLeast(1)
-                val targetH = (originalBitmap.height * ratio).toInt().coerceAtLeast(1)
-                Bitmap.createScaledBitmap(originalBitmap, targetW, targetH, true)
-            } else {
-                originalBitmap
-            }
-
+            val scaledBitmap = decodeDownsampledBitmapFromUri(context, sourceUri, MAX_DIMENSION) ?: return null
             val dir = File(context.filesDir, AVATAR_DIR)
             if (!dir.exists()) dir.mkdirs()
 
             val targetFile = File(dir, fileName)
-            val fos = FileOutputStream(targetFile)
-            scaledBitmap.compress(Bitmap.CompressFormat.JPEG, 90, fos)
-            fos.flush()
-            fos.close()
+            try {
+                FileOutputStream(targetFile).use { fos ->
+                    scaledBitmap.compress(Bitmap.CompressFormat.JPEG, 90, fos)
+                    fos.flush()
+                }
+            } finally {
+                scaledBitmap.recycle()
+            }
 
+            localPathCache[cleanUid] = targetFile.absolutePath
             targetFile.absolutePath
         } catch (e: Exception) {
             null
@@ -339,8 +418,10 @@ object AvatarHelper {
      */
     fun deleteProfilePhoto(context: Context, uid: String?): Boolean {
         val fileName = resolveAvatarFileName(uid) ?: return false
+        val cleanUid = uid?.trim().orEmpty()
         return try {
             val targetFile = File(context.filesDir, "$AVATAR_DIR/$fileName")
+            localPathCache[cleanUid] = ""
             if (targetFile.exists()) {
                 targetFile.delete()
             } else {
@@ -357,12 +438,18 @@ object AvatarHelper {
      */
     fun getLocalProfilePhotoPath(context: Context, uid: String?): String? {
         val fileName = resolveAvatarFileName(uid) ?: return null
+        val cleanUid = uid?.trim().orEmpty()
+        localPathCache[cleanUid]?.let { cached ->
+            return cached.ifEmpty { null }
+        }
         val targetFile = File(context.filesDir, "$AVATAR_DIR/$fileName")
-        return if (targetFile.exists() && targetFile.canRead() && targetFile.length() > 0) {
+        val resolved = if (targetFile.exists() && targetFile.canRead() && targetFile.length() > 0) {
             targetFile.absolutePath
         } else {
-            null
+            ""
         }
+        localPathCache[cleanUid] = resolved
+        return resolved.ifEmpty { null }
     }
 
     private fun decodeSampledBitmap(file: File, reqWidth: Int, reqHeight: Int): Bitmap? {

@@ -17,6 +17,7 @@ import com.bumptech.glide.request.RequestListener
 import com.bumptech.glide.request.target.Target
 import java.io.File
 import java.io.FileOutputStream
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Utility helper for central item photo management:
@@ -32,6 +33,8 @@ object ItemPhotoHelper {
     private const val ITEM_FILE_PREFIX = "item_"
     private const val ITEM_FILE_EXT = ".jpg"
     private const val MAX_DIMENSION = 800
+
+    private val localPathCache = ConcurrentHashMap<String, String>()
 
     /**
      * Resolves the item-specific photo filename.
@@ -58,12 +61,18 @@ object ItemPhotoHelper {
      */
     fun getLocalItemPhotoPath(context: Context, itemId: String?): String? {
         val fileName = resolveItemPhotoFileName(itemId) ?: return null
+        val cleanId = itemId?.trim().orEmpty()
+        localPathCache[cleanId]?.let { cached ->
+            return cached.ifEmpty { null }
+        }
         val file = File(getItemPhotosDir(context), fileName)
-        return if (file.exists() && file.canRead() && file.length() > 0) {
+        val resolved = if (file.exists() && file.canRead() && file.length() > 0) {
             file.absolutePath
         } else {
-            null
+            ""
         }
+        localPathCache[cleanId] = resolved
+        return resolved.ifEmpty { null }
     }
 
     /**
@@ -141,6 +150,7 @@ object ItemPhotoHelper {
             outputStream.close()
             scaledBitmap.recycle()
 
+            itemId?.trim()?.takeIf { it.isNotEmpty() }?.let { localPathCache[it] = destinationFile.absolutePath }
             destinationFile.absolutePath
         } catch (e: Exception) {
             e.printStackTrace()
@@ -153,6 +163,7 @@ object ItemPhotoHelper {
      */
     fun deleteItemPhoto(context: Context, itemId: String?): Boolean {
         val fileName = resolveItemPhotoFileName(itemId) ?: return false
+        itemId?.trim()?.takeIf { it.isNotEmpty() }?.let { localPathCache[it] = "" }
         val file = File(getItemPhotosDir(context), fileName)
         return if (file.exists()) {
             file.delete()
@@ -225,6 +236,8 @@ object ItemPhotoHelper {
         if (imageView == null) return
 
         val remoteUrl = item.primaryImageUrl
+        val density = try { context.resources.displayMetrics.density } catch (_: Exception) { 1f }
+        val targetPx = (targetSizeDp * density).toInt().coerceAtLeast(64)
         if (remoteUrl.isNotBlank()) {
             try {
                 imageView.visibility = View.VISIBLE
@@ -232,6 +245,7 @@ object ItemPhotoHelper {
 
                 Glide.with(context)
                     .load(remoteUrl)
+                    .override(targetPx, targetPx)
                     .diskCacheStrategy(DiskCacheStrategy.ALL)
                     .placeholder(R.drawable.bg_image_fallback)
                     .listener(object : RequestListener<Drawable> {
@@ -283,15 +297,58 @@ object ItemPhotoHelper {
             val localFile = File(localPath)
             val density = try { context.resources.displayMetrics.density } catch (_: Exception) { 1f }
             val targetPx = (targetSizeDp * density).toInt().coerceAtLeast(64)
-            val bitmap = decodeSampledBitmap(localFile, targetPx, targetPx)
-            if (bitmap != null) {
-                imageView.setImageBitmap(bitmap)
+            try {
                 imageView.visibility = View.VISIBLE
                 fallbackContainer?.visibility = View.GONE
+                Glide.with(context)
+                    .load(localFile)
+                    .override(targetPx, targetPx)
+                    .diskCacheStrategy(DiskCacheStrategy.NONE)
+                    .listener(object : RequestListener<Drawable> {
+                        override fun onLoadFailed(
+                            e: GlideException?,
+                            model: Any?,
+                            target: Target<Drawable>,
+                            isFirstResource: Boolean
+                        ): Boolean {
+                            applyDrawableOrCategoryFallback(imageView, item, fallbackContainer, fallbackIcon)
+                            return true
+                        }
+
+                        override fun onResourceReady(
+                            resource: Drawable,
+                            model: Any,
+                            target: Target<Drawable>?,
+                            dataSource: DataSource,
+                            isFirstResource: Boolean
+                        ): Boolean {
+                            imageView.visibility = View.VISIBLE
+                            fallbackContainer?.visibility = View.GONE
+                            return false
+                        }
+                    })
+                    .into(imageView)
                 return
+            } catch (_: Exception) {
+                val bitmap = decodeSampledBitmap(localFile, targetPx, targetPx)
+                if (bitmap != null) {
+                    imageView.setImageBitmap(bitmap)
+                    imageView.visibility = View.VISIBLE
+                    fallbackContainer?.visibility = View.GONE
+                    return
+                }
             }
         }
 
+        applyDrawableOrCategoryFallback(imageView, item, fallbackContainer, fallbackIcon)
+    }
+
+    private fun applyDrawableOrCategoryFallback(
+        imageView: ImageView,
+        item: CampusItem,
+        fallbackContainer: View?,
+        fallbackIcon: ImageView?
+    ) {
         // Bundled drawable fallback
         val res = if (item.drawableRes != 0) item.drawableRes else getFallbackDrawable(item)
         if (res != 0) {

@@ -10,6 +10,14 @@ import java.util.Locale
 
 object ActivityHelper {
 
+    private val timeFormat = ThreadLocal.withInitial {
+        SimpleDateFormat("h:mm a", Locale.US)
+    }
+
+    private val dateFormat = ThreadLocal.withInitial {
+        SimpleDateFormat("dd MMM yyyy", Locale.US)
+    }
+
     fun getActivityDescription(exchange: ExchangeItem): String {
         return when (exchange.type) {
             ExchangeType.BORROW -> when (exchange.status) {
@@ -62,7 +70,7 @@ object ActivityHelper {
             val timePart = trimmed.substringAfter("Today").replace(",", "").trim()
             val cal = Calendar.getInstance()
             try {
-                val time = SimpleDateFormat("h:mm a", Locale.US).parse(timePart)
+                val time = timeFormat.get()?.parse(timePart)
                 if (time != null) {
                     val tCal = Calendar.getInstance().apply { this.time = time }
                     cal.set(Calendar.HOUR_OF_DAY, tCal.get(Calendar.HOUR_OF_DAY))
@@ -80,7 +88,7 @@ object ActivityHelper {
             val timePart = trimmed.substringAfter("Yesterday").replace(",", "").trim()
             val cal = Calendar.getInstance().apply { add(Calendar.DAY_OF_YEAR, -1) }
             try {
-                val time = SimpleDateFormat("h:mm a", Locale.US).parse(timePart)
+                val time = timeFormat.get()?.parse(timePart)
                 if (time != null) {
                     val tCal = Calendar.getInstance().apply { this.time = time }
                     cal.set(Calendar.HOUR_OF_DAY, tCal.get(Calendar.HOUR_OF_DAY))
@@ -102,8 +110,7 @@ object ActivityHelper {
 
         // 4. "dd MMM yyyy" (e.g. "18 Nov 2026")
         try {
-            val sdf = SimpleDateFormat("dd MMM yyyy", Locale.US)
-            val d = sdf.parse(trimmed)
+            val d = dateFormat.get()?.parse(trimmed)
             if (d != null) return d.time
         } catch (_: Exception) {}
 

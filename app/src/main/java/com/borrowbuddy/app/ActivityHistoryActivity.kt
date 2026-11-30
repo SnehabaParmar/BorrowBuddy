@@ -1,10 +1,12 @@
 package com.borrowbuddy.app
 
 import android.content.Intent
-import android.net.Uri
+import android.graphics.drawable.Drawable
 import android.os.Bundle
 import android.view.LayoutInflater
 import android.view.View
+import android.widget.ImageView
+import android.widget.LinearLayout
 import androidx.activity.enableEdgeToEdge
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.view.ViewCompat
@@ -16,6 +18,13 @@ import com.borrowbuddy.app.model.ExchangeRepository
 import com.borrowbuddy.app.model.ExchangeStatus
 import com.borrowbuddy.app.ui.ExchangesFragment
 import com.borrowbuddy.app.util.ActivityHelper
+import com.borrowbuddy.app.util.ItemPhotoHelper
+import com.bumptech.glide.Glide
+import com.bumptech.glide.load.DataSource
+import com.bumptech.glide.load.engine.DiskCacheStrategy
+import com.bumptech.glide.load.engine.GlideException
+import com.bumptech.glide.request.RequestListener
+import com.bumptech.glide.request.target.Target
 
 class ActivityHistoryActivity : AppCompatActivity() {
 
@@ -67,6 +76,7 @@ class ActivityHistoryActivity : AppCompatActivity() {
 
     private fun refreshActivities() {
         val container = binding.layoutActivityHistoryContainer
+        clearContainerGlideTargets(container, R.id.ivActivityThumb)
         container.removeAllViews()
 
         val allExchanges = ExchangeRepository.getAll()
@@ -96,29 +106,45 @@ class ActivityHistoryActivity : AppCompatActivity() {
             rowBinding.tvActivityDescription.text = ActivityHelper.getActivityDescription(exchange)
             rowBinding.tvActivityDate.text = ActivityHelper.getActivityDate(exchange)
 
-            // Thumbnail / Category Icon
-            var imageLoaded = false
-            if (exchange.imageUri.isNotBlank()) {
+            // Thumbnail / Category Icon loaded asynchronously via Glide
+            val thumbPx = (44 * resources.displayMetrics.density).toInt().coerceAtLeast(48)
+            val remoteUrl = exchange.imageUri.trim()
+            if (remoteUrl.startsWith("https://", ignoreCase = true)) {
+                rowBinding.ivActivityThumb.visibility = View.VISIBLE
+                rowBinding.layoutFallback.visibility = View.GONE
                 try {
-                    rowBinding.ivActivityThumb.setImageURI(Uri.parse(exchange.imageUri))
-                    rowBinding.ivActivityThumb.visibility = View.VISIBLE
-                    rowBinding.layoutFallback.visibility = View.GONE
-                    imageLoaded = true
-                } catch (_: Exception) {
-                    imageLoaded = false
-                }
-            }
+                    Glide.with(this)
+                        .load(remoteUrl)
+                        .override(thumbPx, thumbPx)
+                        .diskCacheStrategy(DiskCacheStrategy.ALL)
+                        .placeholder(R.drawable.bg_image_fallback)
+                        .listener(object : RequestListener<Drawable> {
+                            override fun onLoadFailed(
+                                e: GlideException?,
+                                model: Any?,
+                                target: Target<Drawable>,
+                                isFirstResource: Boolean
+                            ): Boolean {
+                                bindActivityFallback(rowBinding, exchange, thumbPx)
+                                return true
+                            }
 
-            if (!imageLoaded) {
-                if (exchange.drawableRes != 0) {
-                    rowBinding.ivActivityThumb.setImageResource(exchange.drawableRes)
-                    rowBinding.ivActivityThumb.visibility = View.VISIBLE
-                    rowBinding.layoutFallback.visibility = View.GONE
-                } else {
-                    rowBinding.ivActivityThumb.visibility = View.GONE
-                    rowBinding.layoutFallback.visibility = View.VISIBLE
-                    rowBinding.ivFallbackIcon.setImageResource(ActivityHelper.getCategoryIcon(exchange.category))
+                            override fun onResourceReady(
+                                resource: Drawable,
+                                model: Any,
+                                target: Target<Drawable>?,
+                                dataSource: DataSource,
+                                isFirstResource: Boolean
+                            ): Boolean {
+                                return false
+                            }
+                        })
+                        .into(rowBinding.ivActivityThumb)
+                } catch (_: Exception) {
+                    bindActivityFallback(rowBinding, exchange, thumbPx)
                 }
+            } else {
+                bindActivityFallback(rowBinding, exchange, thumbPx)
             }
 
             // Divider: hide for last item
@@ -144,5 +170,48 @@ class ActivityHistoryActivity : AppCompatActivity() {
 
             container.addView(rowBinding.root)
         }
+    }
+
+    private fun bindActivityFallback(
+        rowBinding: ItemProfileActivityBinding,
+        exchange: ExchangeItem,
+        thumbPx: Int
+    ) {
+        val localPath = ItemPhotoHelper.getLocalItemPhotoPath(this, exchange.itemId)
+        if (!localPath.isNullOrBlank()) {
+            val bitmap = ItemPhotoHelper.decodeSampledBitmap(java.io.File(localPath), thumbPx, thumbPx)
+            if (bitmap != null) {
+                rowBinding.ivActivityThumb.setImageBitmap(bitmap)
+                rowBinding.ivActivityThumb.visibility = View.VISIBLE
+                rowBinding.layoutFallback.visibility = View.GONE
+                return
+            }
+        }
+
+        if (exchange.drawableRes != 0) {
+            rowBinding.ivActivityThumb.setImageResource(exchange.drawableRes)
+            rowBinding.ivActivityThumb.visibility = View.VISIBLE
+            rowBinding.layoutFallback.visibility = View.GONE
+        } else {
+            rowBinding.ivActivityThumb.visibility = View.GONE
+            rowBinding.layoutFallback.visibility = View.VISIBLE
+            rowBinding.ivFallbackIcon.setImageResource(ActivityHelper.getCategoryIcon(exchange.category))
+        }
+    }
+
+    private fun clearContainerGlideTargets(container: LinearLayout, imageViewId: Int) {
+        for (i in 0 until container.childCount) {
+            val img = container.getChildAt(i).findViewById<ImageView>(imageViewId)
+            if (img != null) {
+                ItemPhotoHelper.clearGlide(this, img)
+            }
+        }
+    }
+
+    override fun onDestroy() {
+        if (::binding.isInitialized) {
+            clearContainerGlideTargets(binding.layoutActivityHistoryContainer, R.id.ivActivityThumb)
+        }
+        super.onDestroy()
     }
 }
