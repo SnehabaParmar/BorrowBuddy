@@ -1,15 +1,114 @@
 package com.borrowbuddy.app.model
 
 import com.borrowbuddy.app.R
+import com.borrowbuddy.app.ui.HandoverVerificationMethod
+import com.borrowbuddy.app.ui.HandoverVerificationResult
+import com.google.firebase.Timestamp
+import com.google.firebase.auth.FirebaseAuth
+import com.google.firebase.firestore.DocumentSnapshot
+import com.google.firebase.firestore.FirebaseFirestore
+import com.google.firebase.firestore.ListenerRegistration
+import java.util.Date
+import java.util.concurrent.CopyOnWriteArrayList
 
 object ExchangeRepository {
 
-    private val listeners = mutableListOf<() -> Unit>()
+    const val COLLECTION_EXCHANGES = "exchanges"
+
+    private val repoLock = Any()
+    private val listeners = CopyOnWriteArrayList<() -> Unit>()
 
     // Unseen Activity State Tracking
-    private val unseenCategories = mutableSetOf<String>(
+    private val unseenCategories = mutableSetOf(
         "LEND_INCOMING",   // New incoming request waiting for review
         "BORROW_ACTIVE"    // New exchange update (handover pending)
+    )
+
+    private val firestore: FirebaseFirestore?
+        get() = try {
+            FirebaseFirestore.getInstance()
+        } catch (_: Exception) {
+            null
+        }
+
+    private val auth: FirebaseAuth?
+        get() = try {
+            FirebaseAuth.getInstance()
+        } catch (_: Exception) {
+            null
+        }
+
+    private val isFirebaseAvailable: Boolean
+        get() = firestore != null && auth != null
+
+    private var borrowListenerRegistration: ListenerRegistration? = null
+    private var lendListenerRegistration: ListenerRegistration? = null
+    private var listeningUid: String? = null
+    private var hasRemoteSessionStarted: Boolean = false
+
+    private val remoteBorrowMap = LinkedHashMap<String, Pair<Long, ExchangeItem>>()
+    private val remoteLendMap = LinkedHashMap<String, Pair<Long, ExchangeItem>>()
+    private val knownIncomingLendIds = mutableSetOf<String>()
+    private val pendingSubmissionKeys = mutableSetOf<String>()
+    private val pendingTransitionIds = mutableSetOf<String>()
+
+    enum class TransitionAction {
+        ACCEPT,
+        DECLINE,
+        CANCEL,
+        CONFIRM_HANDOVER,
+        INITIATE_RETURN,
+        CONFIRM_RETURN
+    }
+
+    internal data class TransitionSpec(
+        val allowedFrom: Set<ExchangeStatus>,
+        val targetStatus: ExchangeStatus,
+        val targetStepIndex: Int,
+        val requiredRole: ExchangeType?
+    )
+
+    private val TRANSITION_SPECS = mapOf(
+        TransitionAction.ACCEPT to TransitionSpec(
+            allowedFrom = setOf(ExchangeStatus.AWAITING_RESPONSE),
+            targetStatus = ExchangeStatus.HANDOVER_PENDING,
+            targetStepIndex = 3,
+            requiredRole = ExchangeType.LEND
+        ),
+        TransitionAction.DECLINE to TransitionSpec(
+            allowedFrom = setOf(ExchangeStatus.AWAITING_RESPONSE),
+            targetStatus = ExchangeStatus.DECLINED,
+            targetStepIndex = 1,
+            requiredRole = ExchangeType.LEND
+        ),
+        TransitionAction.CANCEL to TransitionSpec(
+            allowedFrom = setOf(
+                ExchangeStatus.AWAITING_RESPONSE,
+                ExchangeStatus.ACCEPTED,
+                ExchangeStatus.HANDOVER_PENDING
+            ),
+            targetStatus = ExchangeStatus.CANCELLED,
+            targetStepIndex = 1,
+            requiredRole = ExchangeType.BORROW
+        ),
+        TransitionAction.CONFIRM_HANDOVER to TransitionSpec(
+            allowedFrom = setOf(ExchangeStatus.ACCEPTED, ExchangeStatus.HANDOVER_PENDING),
+            targetStatus = ExchangeStatus.BORROWED,
+            targetStepIndex = 4,
+            requiredRole = ExchangeType.LEND
+        ),
+        TransitionAction.INITIATE_RETURN to TransitionSpec(
+            allowedFrom = setOf(ExchangeStatus.BORROWED, ExchangeStatus.OVERDUE),
+            targetStatus = ExchangeStatus.RETURN_PENDING,
+            targetStepIndex = 5,
+            requiredRole = ExchangeType.BORROW
+        ),
+        TransitionAction.CONFIRM_RETURN to TransitionSpec(
+            allowedFrom = setOf(ExchangeStatus.RETURN_PENDING),
+            targetStatus = ExchangeStatus.COMPLETED,
+            targetStepIndex = 7,
+            requiredRole = ExchangeType.LEND
+        )
     )
 
     fun hasUnseenActivity(tab: ExchangeType): Boolean {
@@ -36,16 +135,141 @@ object ExchangeRepository {
     }
 
     /**
-     * Clear dynamic user-created exchanges, reset modified statuses, and restore pristine demo exchanges.
-     * Prevents Account A's requests and status updates from leaking into Account B.
+     * Clear user-specific exchanges, stop active Firestore listeners, and reset state safely.
+     * In JVM tests where Firebase is uninitialized, restores initial demo seed data.
      */
     fun clearSession() {
-        exchangeList.clear()
-        exchangeList.addAll(createInitialSeedExchanges())
-        unseenCategories.clear()
-        unseenCategories.add("LEND_INCOMING")
-        unseenCategories.add("BORROW_ACTIVE")
+        synchronized(repoLock) {
+            stopListeningLocked()
+            pendingSubmissionKeys.clear()
+            pendingTransitionIds.clear()
+            knownIncomingLendIds.clear()
+            exchangeList.clear()
+            unseenCategories.clear()
+
+            if (!isFirebaseAvailable) {
+                hasRemoteSessionStarted = false
+                exchangeList.addAll(createInitialSeedExchanges())
+                unseenCategories.add("LEND_INCOMING")
+                unseenCategories.add("BORROW_ACTIVE")
+            } else {
+                hasRemoteSessionStarted = false
+            }
+        }
         notifyChanges()
+    }
+
+    private fun stopListeningLocked() {
+        borrowListenerRegistration?.remove()
+        borrowListenerRegistration = null
+        lendListenerRegistration?.remove()
+        lendListenerRegistration = null
+        listeningUid = null
+        remoteBorrowMap.clear()
+        remoteLendMap.clear()
+    }
+
+    /**
+     * Starts real-time Firestore snapshot listeners for the signed-in student's outgoing
+     * borrow requests (`borrowerUid == uid`) and incoming lend requests (`ownerUid == uid`).
+     */
+    fun startListening() {
+        val fs = firestore ?: return
+        val currentUid = try { auth?.currentUser?.uid } catch (_: Exception) { null }
+        if (currentUid.isNullOrBlank()) {
+            synchronized(repoLock) {
+                stopListeningLocked()
+            }
+            return
+        }
+
+        val shouldAttach = synchronized(repoLock) {
+            if (listeningUid == currentUid && borrowListenerRegistration != null && lendListenerRegistration != null) {
+                false
+            } else {
+                stopListeningLocked()
+                listeningUid = currentUid
+                hasRemoteSessionStarted = true
+                exchangeList.clear()
+                unseenCategories.clear()
+                knownIncomingLendIds.clear()
+                true
+            }
+        }
+
+        if (!shouldAttach) return
+        notifyChanges()
+
+        synchronized(repoLock) {
+            if (listeningUid != currentUid) return
+            borrowListenerRegistration = fs.collection(COLLECTION_EXCHANGES)
+                .whereEqualTo("borrowerUid", currentUid)
+                .addSnapshotListener { snapshot, error ->
+                    if (error != null || snapshot == null) return@addSnapshotListener
+                    val parsed = linkedMapOf<String, Pair<Long, ExchangeItem>>()
+                    for (doc in snapshot.documents) {
+                        val exchange = docToExchangeItem(doc, currentUid) ?: continue
+                        val createdAt = parseTimestampMillis(doc.data?.get("createdAt")) ?: 0L
+                        parsed[exchange.id] = createdAt to exchange
+                    }
+                    val changed: Boolean
+                    synchronized(repoLock) {
+                        if (listeningUid != currentUid) return@addSnapshotListener
+                        remoteBorrowMap.clear()
+                        remoteBorrowMap.putAll(parsed)
+                        changed = rebuildExchangeListLocked(currentUid)
+                    }
+                    if (changed) notifyChanges()
+                }
+
+            lendListenerRegistration = fs.collection(COLLECTION_EXCHANGES)
+                .whereEqualTo("ownerUid", currentUid)
+                .addSnapshotListener { snapshot, error ->
+                    if (error != null || snapshot == null) return@addSnapshotListener
+                    val parsed = linkedMapOf<String, Pair<Long, ExchangeItem>>()
+                    for (doc in snapshot.documents) {
+                        val exchange = docToExchangeItem(doc, currentUid) ?: continue
+                        val createdAt = parseTimestampMillis(doc.data?.get("createdAt")) ?: 0L
+                        parsed[exchange.id] = createdAt to exchange
+                    }
+                    val changed: Boolean
+                    synchronized(repoLock) {
+                        if (listeningUid != currentUid) return@addSnapshotListener
+                        var hasNewIncoming = false
+                        parsed.values.forEach { (_, item) ->
+                            if (item.status == ExchangeStatus.AWAITING_RESPONSE && knownIncomingLendIds.add(item.id)) {
+                                hasNewIncoming = true
+                            }
+                        }
+                        if (hasNewIncoming) {
+                            unseenCategories.add("LEND_INCOMING")
+                        }
+                        remoteLendMap.clear()
+                        remoteLendMap.putAll(parsed)
+                        changed = rebuildExchangeListLocked(currentUid) || hasNewIncoming
+                    }
+                    if (changed) notifyChanges()
+                }
+        }
+    }
+
+    private fun rebuildExchangeListLocked(currentUid: String): Boolean {
+        val combined = mutableListOf<Pair<Long, ExchangeItem>>()
+        combined.addAll(remoteBorrowMap.values)
+        combined.addAll(remoteLendMap.values)
+
+        val sortedNormalized = combined
+            .sortedByDescending { it.first }
+            .map { (_, item) ->
+                val resolvedType = resolveExchangeType(item.ownerUid, item.borrowerUid, currentUid) ?: item.type
+                if (resolvedType == item.type) item else item.copy(type = resolvedType)
+            }
+            .distinctBy { it.id }
+
+        if (sortedNormalized == exchangeList) return false
+        exchangeList.clear()
+        exchangeList.addAll(sortedNormalized)
+        return true
     }
 
     private fun createInitialSeedExchanges(): List<ExchangeItem> = listOf(
@@ -368,6 +592,188 @@ object ExchangeRepository {
 
     private val exchangeList = createInitialSeedExchanges().toMutableList()
 
+    private val ACTIVE_ITEM_STATUSES = setOf(
+        ExchangeStatus.ACCEPTED,
+        ExchangeStatus.HANDOVER_PENDING,
+        ExchangeStatus.BORROWED,
+        ExchangeStatus.RETURN_PENDING,
+        ExchangeStatus.OVERDUE
+    )
+
+    internal val OPEN_REQUEST_STATUSES = setOf(
+        ExchangeStatus.AWAITING_RESPONSE,
+        ExchangeStatus.ACCEPTED,
+        ExchangeStatus.HANDOVER_PENDING,
+        ExchangeStatus.BORROWED,
+        ExchangeStatus.RETURN_PENDING,
+        ExchangeStatus.OVERDUE
+    )
+
+    /**
+     * Resolves whether an exchange appears in the current user's BORROW or LEND view
+     * from its participant UIDs. Returns null when the user is not a participant.
+     */
+    fun resolveExchangeType(ownerUid: String, borrowerUid: String, currentUserUid: String): ExchangeType? {
+        if (currentUserUid.isBlank() || ownerUid.isBlank() || borrowerUid.isBlank()) return null
+        if (ownerUid == borrowerUid) return null
+        return when (currentUserUid) {
+            borrowerUid -> ExchangeType.BORROW
+            ownerUid -> ExchangeType.LEND
+            else -> null
+        }
+    }
+
+    internal fun parseTimestampMillis(rawValue: Any?): Long? {
+        return when (rawValue) {
+            is Number -> rawValue.toLong()
+            is Timestamp -> rawValue.toDate().time
+            is Date -> rawValue.time
+            else -> null
+        }
+    }
+
+    fun parseStatus(rawStatus: String?): ExchangeStatus {
+        val clean = rawStatus?.trim()?.uppercase().orEmpty()
+        return ExchangeStatus.entries.firstOrNull { it.name == clean } ?: ExchangeStatus.AWAITING_RESPONSE
+    }
+
+    fun stepIndexForStatus(status: ExchangeStatus): Int {
+        return when (status) {
+            ExchangeStatus.AWAITING_RESPONSE,
+            ExchangeStatus.DECLINED,
+            ExchangeStatus.CANCELLED -> 1
+            ExchangeStatus.ACCEPTED,
+            ExchangeStatus.HANDOVER_PENDING -> 3
+            ExchangeStatus.BORROWED,
+            ExchangeStatus.OVERDUE -> 4
+            ExchangeStatus.RETURN_PENDING -> 5
+            ExchangeStatus.RETURNED,
+            ExchangeStatus.COMPLETED -> 7
+        }
+    }
+
+    fun exchangeToMap(
+        item: ExchangeItem,
+        createdAtMillis: Long = System.currentTimeMillis(),
+        updatedAtMillis: Long = createdAtMillis
+    ): Map<String, Any> {
+        val remoteImageUri = item.imageUri.trim().takeIf { it.startsWith("https://", ignoreCase = true) }.orEmpty()
+        return hashMapOf(
+            "id" to item.id,
+            "exchangeCode" to item.exchangeCode,
+            "itemId" to item.itemId,
+            "title" to item.title,
+            "category" to item.category,
+            "imageUri" to remoteImageUri,
+            "ownerUid" to item.ownerUid,
+            "ownerName" to item.ownerName,
+            "ownerDept" to item.ownerDept,
+            "borrowerUid" to item.borrowerUid,
+            "borrowerName" to item.borrowerName,
+            "borrowerDept" to item.borrowerDept,
+            "pickupSpot" to item.pickupSpot,
+            "duration" to item.duration,
+            "priceLabel" to item.priceLabel,
+            "isFree" to item.isFree,
+            "securityDeposit" to item.securityDeposit,
+            "requestDate" to item.requestDate,
+            "handoverDate" to item.handoverDate,
+            "expectedReturnDate" to item.expectedReturnDate,
+            "borrowerNote" to item.borrowerNote,
+            "status" to item.status.name,
+            "currentStepIndex" to item.currentStepIndex,
+            "pin" to item.pin,
+            "createdAt" to createdAtMillis,
+            "updatedAt" to updatedAtMillis
+        )
+    }
+
+    fun mapToExchangeItem(id: String, data: Map<String, Any>?, currentUserUid: String): ExchangeItem? {
+        if (id.isBlank() || data == null) return null
+
+        val itemId = (data["itemId"] as? String)?.trim().orEmpty()
+        val title = (data["title"] as? String)?.trim().orEmpty()
+        val ownerUid = (data["ownerUid"] as? String)?.trim().orEmpty()
+        val borrowerUid = (data["borrowerUid"] as? String)?.trim().orEmpty()
+        if (itemId.isBlank() || title.isBlank()) return null
+
+        val resolvedType = resolveExchangeType(ownerUid, borrowerUid, currentUserUid) ?: return null
+        val status = parseStatus(data["status"] as? String)
+        val stepIndex = (data["currentStepIndex"] as? Number)?.toInt()?.coerceIn(1, 7)
+            ?: stepIndexForStatus(status)
+        val priceLabel = (data["priceLabel"] as? String)?.ifBlank { "FREE" } ?: "FREE"
+        val isFree = (data["isFree"] as? Boolean) ?: priceLabel.equals("FREE", ignoreCase = true)
+        val rawImageUri = (data["imageUri"] as? String)?.trim().orEmpty()
+        val safeImageUri = if (rawImageUri.startsWith("https://", ignoreCase = true)) rawImageUri else ""
+
+        return ExchangeItem(
+            id = id,
+            itemId = itemId,
+            exchangeCode = (data["exchangeCode"] as? String)?.ifBlank { "#EX-0000" } ?: "#EX-0000",
+            type = resolvedType,
+            title = title,
+            category = (data["category"] as? String)?.ifBlank { "TECH" } ?: "TECH",
+            drawableRes = 0,
+            imageUri = safeImageUri,
+            ownerName = (data["ownerName"] as? String)?.ifBlank { "Student" } ?: "Student",
+            ownerDept = (data["ownerDept"] as? String)?.ifBlank { "IMSc.IT" } ?: "IMSc.IT",
+            ownerUid = ownerUid,
+            borrowerName = (data["borrowerName"] as? String)?.ifBlank { "Student" } ?: "Student",
+            borrowerDept = (data["borrowerDept"] as? String)?.ifBlank { "IMSc.IT" } ?: "IMSc.IT",
+            borrowerUid = borrowerUid,
+            pickupSpot = (data["pickupSpot"] as? String)?.ifBlank { "Main Library" } ?: "Main Library",
+            duration = (data["duration"] as? String)?.ifBlank { "1 Day" } ?: "1 Day",
+            priceLabel = priceLabel,
+            isFree = isFree,
+            securityDeposit = (data["securityDeposit"] as? String)?.ifBlank { "None" } ?: "None",
+            requestDate = (data["requestDate"] as? String)?.ifBlank { "Just now" } ?: "Just now",
+            handoverDate = (data["handoverDate"] as? String).orEmpty(),
+            expectedReturnDate = (data["expectedReturnDate"] as? String).orEmpty(),
+            borrowerNote = (data["borrowerNote"] as? String).orEmpty(),
+            status = status,
+            currentStepIndex = stepIndex,
+            pin = (data["pin"] as? String)?.trim().orEmpty()
+        )
+    }
+
+    fun docToExchangeItem(doc: DocumentSnapshot, currentUserUid: String): ExchangeItem? {
+        return mapToExchangeItem(doc.id, doc.data, currentUserUid)
+    }
+
+    /**
+     * Checks whether the same borrower already has an open/active request for this item.
+     */
+    fun hasDuplicateActiveRequest(
+        exchanges: List<ExchangeItem>,
+        itemId: String,
+        borrowerUid: String
+    ): Boolean {
+        if (itemId.isBlank() || borrowerUid.isBlank()) return false
+        return exchanges.any {
+            it.itemId == itemId &&
+                it.borrowerUid == borrowerUid &&
+                it.status in OPEN_REQUEST_STATUSES
+        }
+    }
+
+    /**
+     * Merges borrow and lend query results for [currentUserUid], resolving each item's
+     * role dynamically from participant UIDs and removing any duplicates by document ID.
+     */
+    fun mergeParticipantExchanges(
+        borrowItems: List<ExchangeItem>,
+        lendItems: List<ExchangeItem>,
+        currentUserUid: String
+    ): List<ExchangeItem> {
+        return (borrowItems + lendItems)
+            .mapNotNull { item ->
+                val resolvedType = resolveExchangeType(item.ownerUid, item.borrowerUid, currentUserUid)
+                    ?: return@mapNotNull null
+                if (item.type == resolvedType) item else item.copy(type = resolvedType)
+            }
+            .distinctBy { it.id }
+    }
+
     /**
      * Determine whether an item is available or currently committed to an active exchange.
      * An item in HANDOVER_PENDING, BORROWED, RETURN_PENDING, or ACCEPTED is unavailable.
@@ -375,14 +781,31 @@ object ExchangeRepository {
      */
     fun isItemAvailable(itemId: String): Boolean {
         if (itemId.isBlank()) return true
-        val activeStatuses = setOf(
-            ExchangeStatus.ACCEPTED,
-            ExchangeStatus.HANDOVER_PENDING,
-            ExchangeStatus.BORROWED,
-            ExchangeStatus.RETURN_PENDING,
-            ExchangeStatus.OVERDUE
-        )
-        return exchangeList.none { it.itemId == itemId && it.status in activeStatuses }
+        return synchronized(repoLock) {
+            exchangeList.none { it.itemId == itemId && it.status in ACTIVE_ITEM_STATUSES }
+        }
+    }
+
+    fun countCompletedLends(ownerUid: String): Int {
+        if (ownerUid.isBlank()) return 0
+        return synchronized(repoLock) {
+            exchangeList.count {
+                it.type == ExchangeType.LEND &&
+                    it.status == ExchangeStatus.COMPLETED &&
+                    it.ownerUid == ownerUid
+            }
+        }
+    }
+
+    fun countCompletedBorrows(borrowerUid: String): Int {
+        if (borrowerUid.isBlank()) return 0
+        return synchronized(repoLock) {
+            exchangeList.count {
+                it.type == ExchangeType.BORROW &&
+                    it.status == ExchangeStatus.COMPLETED &&
+                    it.borrowerUid == borrowerUid
+            }
+        }
     }
 
     fun registerListener(listener: () -> Unit) {
@@ -399,41 +822,57 @@ object ExchangeRepository {
         listeners.forEach { it.invoke() }
     }
 
-    fun getAll(): List<ExchangeItem> = exchangeList.toList()
+    fun getAll(): List<ExchangeItem> = synchronized(repoLock) { exchangeList.toList() }
 
-    fun getBorrowItems(): List<ExchangeItem> =
-        exchangeList.filter { it.type == ExchangeType.BORROW }
+    fun getBorrowItems(): List<ExchangeItem> = synchronized(repoLock) {
+        val currentUid = listeningUid ?: try { auth?.currentUser?.uid } catch (_: Exception) { null }
+        if (!currentUid.isNullOrBlank()) {
+            exchangeList.filter { resolveExchangeType(it.ownerUid, it.borrowerUid, currentUid) == ExchangeType.BORROW }
+        } else {
+            exchangeList.filter { it.type == ExchangeType.BORROW }
+        }
+    }
 
-    fun getLendItems(): List<ExchangeItem> =
-        exchangeList.filter { it.type == ExchangeType.LEND }
+    fun getLendItems(): List<ExchangeItem> = synchronized(repoLock) {
+        val currentUid = listeningUid ?: try { auth?.currentUser?.uid } catch (_: Exception) { null }
+        if (!currentUid.isNullOrBlank()) {
+            exchangeList.filter { resolveExchangeType(it.ownerUid, it.borrowerUid, currentUid) == ExchangeType.LEND }
+        } else {
+            exchangeList.filter { it.type == ExchangeType.LEND }
+        }
+    }
 
-    fun findById(id: String): ExchangeItem? =
+    fun findById(id: String): ExchangeItem? = synchronized(repoLock) {
         exchangeList.find { it.id == id }
+    }
 
+    @JvmOverloads
     fun addBorrowRequest(
         item: CampusItem,
         returnTime: String,
         borrowerNote: String,
-        pin: String
+        pin: String,
+        onComplete: ((Boolean, String?) -> Unit)? = null
     ): ExchangeItem {
         val currentProfile = StudentProfileRepository.getCurrentUserProfile()
-        val currentAuth = try {
-            com.google.firebase.auth.FirebaseAuth.getInstance().currentUser
-        } catch (_: Exception) {
-            null
-        }
-        val borrowerUid = currentAuth?.uid ?: currentProfile.id
+        val currentAuth = try { auth?.currentUser } catch (_: Exception) { null }
+        val borrowerUid = currentAuth?.uid?.takeIf { it.isNotBlank() } ?: currentProfile.id
         val borrowerName = currentAuth?.displayName?.ifBlank { currentProfile.fullName } ?: currentProfile.fullName
+        val remoteUrl = item.primaryImageUrl.ifBlank { item.imageUri }
+
+        val fs = firestore
+        val docRef = fs?.collection(COLLECTION_EXCHANGES)?.document()
+        val generatedId = docRef?.id ?: ("ex_b_" + System.currentTimeMillis())
 
         val newExchange = ExchangeItem(
-            id = "ex_b_" + System.currentTimeMillis(),
+            id = generatedId,
             itemId = item.id,
             exchangeCode = "#EX-" + (1000 + kotlin.random.Random.nextInt(9000)),
             type = ExchangeType.BORROW,
             title = item.title,
             category = item.category,
             drawableRes = item.drawableRes,
-            imageUri = item.imageUri,
+            imageUri = remoteUrl,
             ownerName = item.ownerName,
             ownerDept = item.department,
             ownerUid = item.ownerUid,
@@ -452,52 +891,575 @@ object ExchangeRepository {
             currentStepIndex = 1,
             pin = pin
         )
-        exchangeList.add(0, newExchange)
-        addUnseenActivity("BORROW_PENDING")
-        notifyChanges()
+
+        if (fs == null || !isFirebaseAvailable) {
+            val duplicate = synchronized(repoLock) {
+                if (hasDuplicateActiveRequest(exchangeList, item.id, borrowerUid)) {
+                    true
+                } else {
+                    exchangeList.add(0, newExchange)
+                    unseenCategories.add("BORROW_PENDING")
+                    false
+                }
+            }
+            if (duplicate) {
+                onComplete?.invoke(false, "You already have an active borrow request for this item")
+            } else {
+                notifyChanges()
+                onComplete?.invoke(true, null)
+            }
+            return newExchange
+        }
+
+        val signedInUid = currentAuth?.uid.orEmpty()
+        if (signedInUid.isBlank()) {
+            onComplete?.invoke(false, "Please sign in to borrow items")
+            return newExchange
+        }
+        if (item.id.isBlank() || item.ownerUid.isBlank()) {
+            onComplete?.invoke(false, "Listing information is incomplete")
+            return newExchange
+        }
+        if (item.ownerUid == signedInUid) {
+            onComplete?.invoke(false, "You cannot borrow your own listing")
+            return newExchange
+        }
+
+        val submissionKey = "${signedInUid}::${item.id}"
+        val blockedReason = synchronized(repoLock) {
+            when {
+                pendingSubmissionKeys.contains(submissionKey) -> "Borrow request is already being submitted"
+                hasDuplicateActiveRequest(exchangeList, item.id, signedInUid) ->
+                    "You already have an active borrow request for this item"
+                else -> {
+                    pendingSubmissionKeys.add(submissionKey)
+                    null
+                }
+            }
+        }
+        if (blockedReason != null) {
+            onComplete?.invoke(false, blockedReason)
+            return newExchange
+        }
+
+        val now = System.currentTimeMillis()
+        fs.collection(COLLECTION_EXCHANGES)
+            .whereEqualTo("borrowerUid", signedInUid)
+            .whereEqualTo("itemId", item.id)
+            .get()
+            .addOnSuccessListener { snapshot ->
+                val hasRemoteDuplicate = snapshot.documents.any { doc ->
+                    val status = parseStatus(doc.getString("status"))
+                    status in OPEN_REQUEST_STATUSES
+                }
+                if (hasRemoteDuplicate) {
+                    synchronized(repoLock) {
+                        pendingSubmissionKeys.remove(submissionKey)
+                    }
+                    onComplete?.invoke(false, "You already have an active borrow request for this item")
+                    return@addOnSuccessListener
+                }
+
+                val dataMap = exchangeToMap(newExchange, createdAtMillis = now, updatedAtMillis = now)
+                fs.collection(COLLECTION_EXCHANGES).document(newExchange.id).set(dataMap)
+                    .addOnSuccessListener {
+                        synchronized(repoLock) {
+                            pendingSubmissionKeys.remove(submissionKey)
+                            if (listeningUid == signedInUid) {
+                                remoteBorrowMap[newExchange.id] = now to newExchange
+                                rebuildExchangeListLocked(signedInUid)
+                            } else if (exchangeList.none { it.id == newExchange.id }) {
+                                exchangeList.add(0, newExchange)
+                            }
+                            unseenCategories.add("BORROW_PENDING")
+                        }
+                        NotificationRepository.publishExchangeNotification(
+                            exchange = newExchange,
+                            newStatus = ExchangeStatus.AWAITING_RESPONSE,
+                            actorUid = signedInUid
+                        )
+                        notifyChanges()
+                        onComplete?.invoke(true, null)
+                    }
+                    .addOnFailureListener { e ->
+                        synchronized(repoLock) {
+                            pendingSubmissionKeys.remove(submissionKey)
+                        }
+                        onComplete?.invoke(false, e.localizedMessage ?: "Failed to submit borrow request")
+                    }
+            }
+            .addOnFailureListener { e ->
+                synchronized(repoLock) {
+                    pendingSubmissionKeys.remove(submissionKey)
+                }
+                onComplete?.invoke(false, e.localizedMessage ?: "Failed to verify existing requests")
+            }
+
         return newExchange
     }
 
-    // State Transitions
-    fun acceptRequest(id: String) {
-        val item = findById(id) ?: return
-        item.status = ExchangeStatus.HANDOVER_PENDING
-        item.currentStepIndex = 3
-        notifyChanges()
+    internal fun validateTransition(
+        action: TransitionAction,
+        currentStatus: ExchangeStatus,
+        ownerUid: String,
+        borrowerUid: String,
+        actorUid: String?
+    ): String? {
+        val spec = TRANSITION_SPECS[action] ?: return "Unsupported exchange action"
+        if (currentStatus == spec.targetStatus) {
+            return "Exchange is already ${spec.targetStatus.displayName.lowercase()}"
+        }
+        if (currentStatus !in spec.allowedFrom) {
+            return "Cannot perform this action while status is ${currentStatus.displayName}"
+        }
+        if (!actorUid.isNullOrBlank()) {
+            val actorRole = resolveExchangeType(ownerUid, borrowerUid, actorUid)
+                ?: return "You are not a participant in this exchange"
+            if (spec.requiredRole != null && actorRole != spec.requiredRole) {
+                return if (spec.requiredRole == ExchangeType.LEND) {
+                    "Only the item owner can perform this action"
+                } else {
+                    "Only the borrower can perform this action"
+                }
+            }
+        }
+        return null
     }
 
-    fun declineRequest(id: String) {
-        val item = findById(id) ?: return
-        item.status = ExchangeStatus.DECLINED
-        item.currentStepIndex = 1
-        notifyChanges()
+    private val HANDOVER_PIN_REGEX = Regex("^[0-9]{4}$")
+
+    internal fun validateHandoverVerification(
+        targetExchangeId: String,
+        snapshotExchangeId: String,
+        enteredPin: String,
+        storedPin: String,
+        currentStatus: ExchangeStatus,
+        ownerUid: String,
+        borrowerUid: String,
+        actorUid: String?,
+        verificationMethod: HandoverVerificationMethod?
+    ): String? {
+        if (targetExchangeId.isBlank() || snapshotExchangeId.isBlank() || targetExchangeId != snapshotExchangeId) {
+            return "Exchange record does not match the verification request"
+        }
+        if (verificationMethod == null) {
+            return "Verification method is required"
+        }
+        val transitionError = validateTransition(
+            action = TransitionAction.CONFIRM_HANDOVER,
+            currentStatus = currentStatus,
+            ownerUid = ownerUid,
+            borrowerUid = borrowerUid,
+            actorUid = actorUid
+        )
+        if (transitionError != null) {
+            return transitionError
+        }
+        if (!HANDOVER_PIN_REGEX.matches(enteredPin)) {
+            return "Enter a valid 4-digit handover PIN"
+        }
+        val cleanStoredPin = storedPin.trim()
+        if (!HANDOVER_PIN_REGEX.matches(cleanStoredPin)) {
+            return "Handover PIN is unavailable for this exchange"
+        }
+        if (enteredPin != cleanStoredPin) {
+            return "Incorrect handover PIN. Please verify the borrower's pass and try again."
+        }
+        return null
     }
 
-    fun cancelRequest(id: String) {
-        val item = findById(id) ?: return
-        item.status = ExchangeStatus.CANCELLED
-        item.currentStepIndex = 1
-        notifyChanges()
+    internal fun buildTransitionUpdates(
+        action: TransitionAction,
+        targetStatus: ExchangeStatus,
+        targetStepIndex: Int,
+        updatedAtMillis: Long,
+        existingHandoverDate: String?,
+        verifiedPin: String? = null,
+        verificationMethod: HandoverVerificationMethod? = null
+    ): Map<String, Any> {
+        val updates = hashMapOf<String, Any>(
+            "status" to targetStatus.name,
+            "currentStepIndex" to targetStepIndex,
+            "updatedAt" to updatedAtMillis
+        )
+        if (action == TransitionAction.CONFIRM_HANDOVER) {
+            if (existingHandoverDate.isNullOrBlank()) {
+                updates["handoverDate"] = "Just now"
+            }
+            val cleanPin = verifiedPin?.trim().orEmpty()
+            if (cleanPin.isNotEmpty()) {
+                updates["handoverVerifiedPin"] = cleanPin
+            }
+            if (verificationMethod != null) {
+                updates["handoverVerificationMethod"] = verificationMethod.name
+            }
+        }
+        return updates
     }
 
-    fun confirmHandover(id: String) {
-        val item = findById(id) ?: return
-        item.status = ExchangeStatus.BORROWED
-        item.currentStepIndex = 4
-        notifyChanges()
+    /**
+     * Determines whether an item's Firestore `isAvailable` flag should be updated after [action]
+     * succeeds from [previousStatus]. Returns `false` when marking borrowed/unavailable, `true`
+     * when restoring availability, or `null` when no item document update is needed.
+     */
+    internal fun availabilityUpdateForTransition(
+        action: TransitionAction,
+        previousStatus: ExchangeStatus,
+        ownerUid: String,
+        actorUid: String?
+    ): Boolean? {
+        return when (action) {
+            TransitionAction.ACCEPT -> false
+            TransitionAction.CONFIRM_RETURN -> true
+            TransitionAction.CANCEL -> if (previousStatus in ACTIVE_ITEM_STATUSES) true else null
+            else -> null
+        }
     }
 
-    fun initiateReturn(id: String) {
-        val item = findById(id) ?: return
-        item.status = ExchangeStatus.RETURN_PENDING
-        item.currentStepIndex = 5
-        notifyChanges()
+    @Deprecated(
+        message = "Unverified handover is disabled. Use confirmHandoverWithVerification.",
+        replaceWith = ReplaceWith("confirmHandoverWithVerification(id, enteredPin, verificationMethod, onComplete)")
+    )
+    @JvmOverloads
+    fun confirmHandover(id: String, onComplete: ((Boolean, String?) -> Unit)? = null) {
+        onComplete?.invoke(false, "Handover requires QR pass or 4-digit PIN verification")
     }
 
-    fun confirmReturn(id: String) {
-        val item = findById(id) ?: return
-        item.status = ExchangeStatus.COMPLETED
-        item.currentStepIndex = 7
-        notifyChanges()
+    /**
+     * Verifies lender ownership, exchange status, exchange ID, and exact 4-digit PIN match
+     * before transitioning the exchange to [ExchangeStatus.BORROWED].
+     */
+    @JvmOverloads
+    fun confirmHandoverWithVerification(
+        exchangeId: String,
+        enteredPin: String,
+        verificationMethod: HandoverVerificationMethod,
+        onComplete: ((Boolean, String?) -> Unit)? = null
+    ) {
+        performStatusTransition(
+            id = exchangeId,
+            action = TransitionAction.CONFIRM_HANDOVER,
+            enteredPin = enteredPin,
+            verificationMethod = verificationMethod,
+            onComplete = onComplete
+        )
+    }
+
+    /**
+     * Convenience overload accepting [HandoverVerificationResult] directly from the verification UI,
+     * rejecting passes captured for a different exchange.
+     */
+    @JvmOverloads
+    fun confirmHandoverWithVerification(
+        targetExchangeId: String,
+        verificationResult: HandoverVerificationResult,
+        onComplete: ((Boolean, String?) -> Unit)? = null
+    ) {
+        val cleanTargetId = targetExchangeId.trim()
+        if (cleanTargetId.isEmpty()) {
+            onComplete?.invoke(false, "Invalid exchange ID")
+            return
+        }
+        val capturedId = verificationResult.exchangeId.trim()
+        when (verificationResult.method) {
+            HandoverVerificationMethod.QR_SCAN -> {
+                if (capturedId.isEmpty() || capturedId != cleanTargetId) {
+                    onComplete?.invoke(false, "Scanned QR pass does not match this exchange")
+                    return
+                }
+            }
+            HandoverVerificationMethod.MANUAL_OTP -> {
+                if (capturedId.isNotEmpty() && capturedId != cleanTargetId) {
+                    onComplete?.invoke(false, "Entered PIN verification does not match this exchange")
+                    return
+                }
+            }
+        }
+        confirmHandoverWithVerification(
+            exchangeId = cleanTargetId,
+            enteredPin = verificationResult.pin,
+            verificationMethod = verificationResult.method,
+            onComplete = onComplete
+        )
+    }
+
+    @JvmOverloads
+    fun initiateReturn(id: String, onComplete: ((Boolean, String?) -> Unit)? = null) {
+        performStatusTransition(id, TransitionAction.INITIATE_RETURN, onComplete = onComplete)
+    }
+
+    @JvmOverloads
+    fun confirmReturn(id: String, onComplete: ((Boolean, String?) -> Unit)? = null) {
+        performStatusTransition(id, TransitionAction.CONFIRM_RETURN, onComplete = onComplete)
+    }
+
+    @JvmOverloads
+    fun acceptRequest(id: String, onComplete: ((Boolean, String?) -> Unit)? = null) {
+        performStatusTransition(id, TransitionAction.ACCEPT, onComplete = onComplete)
+    }
+
+    @JvmOverloads
+    fun declineRequest(id: String, onComplete: ((Boolean, String?) -> Unit)? = null) {
+        performStatusTransition(id, TransitionAction.DECLINE, onComplete = onComplete)
+    }
+
+    @JvmOverloads
+    fun cancelRequest(id: String, onComplete: ((Boolean, String?) -> Unit)? = null) {
+        performStatusTransition(id, TransitionAction.CANCEL, onComplete = onComplete)
+    }
+
+    private fun performStatusTransition(
+        id: String,
+        action: TransitionAction,
+        enteredPin: String? = null,
+        verificationMethod: HandoverVerificationMethod? = null,
+        onComplete: ((Boolean, String?) -> Unit)?
+    ) {
+        val spec = TRANSITION_SPECS[action] ?: run {
+            onComplete?.invoke(false, "Unsupported exchange action")
+            return
+        }
+        if (action == TransitionAction.CONFIRM_HANDOVER && (enteredPin.isNullOrBlank() || verificationMethod == null)) {
+            onComplete?.invoke(false, "Handover requires QR pass or 4-digit PIN verification")
+            return
+        }
+
+        val fs = firestore
+        if (fs == null || !isFirebaseAvailable) {
+            val validationError = synchronized(repoLock) {
+                val idx = exchangeList.indexOfFirst { it.id == id }
+                if (idx == -1) return@synchronized "Exchange not found"
+                val item = exchangeList[idx]
+                val err = if (action == TransitionAction.CONFIRM_HANDOVER) {
+                    validateHandoverVerification(
+                        targetExchangeId = id,
+                        snapshotExchangeId = item.id,
+                        enteredPin = enteredPin.orEmpty(),
+                        storedPin = item.pin,
+                        currentStatus = item.status,
+                        ownerUid = item.ownerUid,
+                        borrowerUid = item.borrowerUid,
+                        actorUid = null,
+                        verificationMethod = verificationMethod
+                    )
+                } else {
+                    validateTransition(action, item.status, item.ownerUid, item.borrowerUid, null)
+                }
+                if (err != null) return@synchronized err
+                item.status = spec.targetStatus
+                item.currentStepIndex = spec.targetStepIndex
+                if (spec.targetStatus == ExchangeStatus.BORROWED && item.handoverDate.isBlank()) {
+                    exchangeList[idx] = item.copy(handoverDate = "Just now")
+                }
+                null
+            }
+            if (validationError != null) {
+                onComplete?.invoke(false, validationError)
+            } else {
+                notifyChanges()
+                onComplete?.invoke(true, null)
+            }
+            return
+        }
+
+        val signedInUid = try { auth?.currentUser?.uid } catch (_: Exception) { null }
+        if (signedInUid.isNullOrBlank()) {
+            onComplete?.invoke(false, "Please sign in to update this exchange")
+            return
+        }
+
+        val precheckError = synchronized(repoLock) {
+            if (pendingTransitionIds.contains(id)) {
+                return@synchronized "Update already in progress"
+            }
+            val current = exchangeList.find { it.id == id }
+                ?: return@synchronized "Exchange not found"
+            val err = if (action == TransitionAction.CONFIRM_HANDOVER) {
+                validateHandoverVerification(
+                    targetExchangeId = id,
+                    snapshotExchangeId = current.id,
+                    enteredPin = enteredPin.orEmpty(),
+                    storedPin = current.pin,
+                    currentStatus = current.status,
+                    ownerUid = current.ownerUid,
+                    borrowerUid = current.borrowerUid,
+                    actorUid = signedInUid,
+                    verificationMethod = verificationMethod
+                )
+            } else {
+                validateTransition(action, current.status, current.ownerUid, current.borrowerUid, signedInUid)
+            }
+            if (err != null) return@synchronized err
+            pendingTransitionIds.add(id)
+            null
+        }
+        if (precheckError != null) {
+            onComplete?.invoke(false, precheckError)
+            return
+        }
+
+        val exchangeRef = fs.collection(COLLECTION_EXCHANGES).document(id)
+        val now = System.currentTimeMillis()
+        var updatedServerExchange: ExchangeItem? = null
+
+        fs.runTransaction { transaction ->
+            val snapshot = transaction.get(exchangeRef)
+            if (!snapshot.exists()) {
+                throw IllegalStateException("Exchange record no longer exists")
+            }
+
+            val ownerUid = snapshot.getString("ownerUid").orEmpty().trim()
+            val borrowerUid = snapshot.getString("borrowerUid").orEmpty().trim()
+            val currentStatus = parseStatus(snapshot.getString("status"))
+            val validationError = if (action == TransitionAction.CONFIRM_HANDOVER) {
+                val serverPin = snapshot.getString("pin").orEmpty()
+                validateHandoverVerification(
+                    targetExchangeId = id,
+                    snapshotExchangeId = snapshot.id,
+                    enteredPin = enteredPin.orEmpty(),
+                    storedPin = serverPin,
+                    currentStatus = currentStatus,
+                    ownerUid = ownerUid,
+                    borrowerUid = borrowerUid,
+                    actorUid = signedInUid,
+                    verificationMethod = verificationMethod
+                )
+            } else {
+                validateTransition(action, currentStatus, ownerUid, borrowerUid, signedInUid)
+            }
+            if (validationError != null) {
+                throw IllegalStateException(validationError)
+            }
+
+            val serverItemId = snapshot.getString("itemId").orEmpty().trim()
+            val availabilityTarget = availabilityUpdateForTransition(
+                action = action,
+                previousStatus = currentStatus,
+                ownerUid = ownerUid,
+                actorUid = signedInUid
+            )
+
+            // Read item document BEFORE any writes in the transaction
+            val itemRef = if (availabilityTarget != null && serverItemId.isNotBlank()) {
+                fs.collection(ItemRepository.COLLECTION_ITEMS).document(serverItemId)
+            } else {
+                null
+            }
+            val itemSnap = itemRef?.let { transaction.get(it) }
+
+            if (action == TransitionAction.ACCEPT && itemSnap != null && itemSnap.exists()) {
+                val currentlyAvailable = itemSnap.getBoolean("isAvailable") ?: true
+                if (!currentlyAvailable) {
+                    throw IllegalStateException("This item is already committed to another active exchange")
+                }
+            }
+
+            val parsedItem = docToExchangeItem(snapshot, signedInUid)
+            if (parsedItem != null) {
+                updatedServerExchange = parsedItem.copy(
+                    status = spec.targetStatus,
+                    currentStepIndex = spec.targetStepIndex,
+                    handoverDate = if (spec.targetStatus == ExchangeStatus.BORROWED && parsedItem.handoverDate.isBlank()) {
+                        "Just now"
+                    } else {
+                        parsedItem.handoverDate
+                    }
+                )
+            }
+
+            val updates = buildTransitionUpdates(
+                action = action,
+                targetStatus = spec.targetStatus,
+                targetStepIndex = spec.targetStepIndex,
+                updatedAtMillis = now,
+                existingHandoverDate = snapshot.getString("handoverDate"),
+                verifiedPin = enteredPin,
+                verificationMethod = verificationMethod
+            )
+            transaction.update(exchangeRef, updates)
+
+            // Atomically update item availability and activeExchangeId in the same transaction
+            if (itemRef != null && itemSnap != null && itemSnap.exists()) {
+                if (availabilityTarget == false) {
+                    transaction.update(
+                        itemRef,
+                        mapOf(
+                            "isAvailable" to false,
+                            "activeExchangeId" to id,
+                            "updatedAt" to now
+                        )
+                    )
+                } else if (availabilityTarget == true) {
+                    val isOwnerActor = signedInUid == ownerUid
+                    val canBorrowerRestore = action == TransitionAction.CANCEL &&
+                        itemSnap.getBoolean("isAvailable") == false &&
+                        itemSnap.getString("activeExchangeId") == id
+                    if (isOwnerActor || canBorrowerRestore) {
+                        transaction.update(
+                            itemRef,
+                            mapOf(
+                                "isAvailable" to true,
+                                "activeExchangeId" to "",
+                                "updatedAt" to now
+                            )
+                        )
+                    }
+                }
+            }
+            null
+        }.addOnSuccessListener {
+            synchronized(repoLock) {
+                pendingTransitionIds.remove(id)
+                updateLocalExchangeCacheLocked(id, spec)
+            }
+            updatedServerExchange?.let { updatedExchange ->
+                NotificationRepository.publishExchangeNotification(
+                    exchange = updatedExchange,
+                    newStatus = spec.targetStatus,
+                    actorUid = signedInUid
+                )
+            }
+            notifyChanges()
+            onComplete?.invoke(true, null)
+        }.addOnFailureListener { e ->
+            synchronized(repoLock) {
+                pendingTransitionIds.remove(id)
+            }
+            onComplete?.invoke(false, e.localizedMessage ?: "Failed to update exchange status")
+        }
+    }
+
+    private fun updateLocalExchangeCacheLocked(id: String, spec: TransitionSpec) {
+        val handoverValue = if (spec.targetStatus == ExchangeStatus.BORROWED) "Just now" else null
+
+        remoteBorrowMap[id]?.let { (createdAt, item) ->
+            remoteBorrowMap[id] = createdAt to item.copy(
+                status = spec.targetStatus,
+                currentStepIndex = spec.targetStepIndex,
+                handoverDate = item.handoverDate.ifBlank { handoverValue.orEmpty() }
+            )
+        }
+        remoteLendMap[id]?.let { (createdAt, item) ->
+            remoteLendMap[id] = createdAt to item.copy(
+                status = spec.targetStatus,
+                currentStepIndex = spec.targetStepIndex,
+                handoverDate = item.handoverDate.ifBlank { handoverValue.orEmpty() }
+            )
+        }
+
+        val currentUid = listeningUid
+        if (!currentUid.isNullOrBlank()) {
+            rebuildExchangeListLocked(currentUid)
+        } else {
+            val idx = exchangeList.indexOfFirst { it.id == id }
+            if (idx != -1) {
+                val item = exchangeList[idx]
+                item.status = spec.targetStatus
+                item.currentStepIndex = spec.targetStepIndex
+                if (handoverValue != null && item.handoverDate.isBlank()) {
+                    exchangeList[idx] = item.copy(handoverDate = handoverValue)
+                }
+            }
+        }
     }
 }
