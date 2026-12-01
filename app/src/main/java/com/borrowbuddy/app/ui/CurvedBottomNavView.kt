@@ -50,7 +50,11 @@ class CurvedBottomNavView @JvmOverloads constructor(
         setWillNotDraw(false)
         clipChildren = false
         clipToPadding = false
-        setLayerType(LAYER_TYPE_SOFTWARE, bgPaint)
+        // Paint.setShadowLayer on Path is hardware-accelerated on API 28+; avoid software-layer
+        // CPU rasterization over scrollable content on modern Android devices.
+        if (android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.P) {
+            setLayerType(LAYER_TYPE_SOFTWARE, bgPaint)
+        }
         setupViews()
     }
 
@@ -173,13 +177,15 @@ class CurvedBottomNavView @JvmOverloads constructor(
             .start()
     }
 
-    override fun onDraw(canvas: Canvas) {
-        super.onDraw(canvas)
-        val widthF = width.toFloat()
-        val heightF = height.toFloat()
-        if (widthF == 0f) return
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        super.onSizeChanged(w, h, oldw, oldh)
+        rebuildBackgroundPath(w.toFloat(), h.toFloat())
+    }
 
+    private fun rebuildBackgroundPath(widthF: Float, heightF: Float) {
         bgPath.reset()
+        if (widthF <= 0f || heightF <= 0f) return
+
         bgPath.moveTo(0f, barTopY)
 
         val cx = widthF / 2f
@@ -206,8 +212,16 @@ class CurvedBottomNavView @JvmOverloads constructor(
         bgPath.lineTo(widthF, heightF)
         bgPath.lineTo(0f, heightF)
         bgPath.close()
+    }
 
-        canvas.drawPath(bgPath, bgPaint)
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+        if (bgPath.isEmpty && width > 0 && height > 0) {
+            rebuildBackgroundPath(width.toFloat(), height.toFloat())
+        }
+        if (!bgPath.isEmpty) {
+            canvas.drawPath(bgPath, bgPaint)
+        }
     }
 
     fun selectTab(index: Int) {

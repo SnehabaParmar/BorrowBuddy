@@ -20,6 +20,11 @@
         android:supportsRtl="true"
         android:theme="@style/Theme.BorrowBuddy">
 
+        <!-- Google Play Services Code Scanner module (no CAMERA permission required) -->
+        <meta-data
+            android:name="com.google.mlkit.vision.DEPENDENCIES"
+            android:value="barcode_ui" />
+
         <!-- Your Splash Screen: App Launcher -->
         <activity
             android:name=".SplashActivity"

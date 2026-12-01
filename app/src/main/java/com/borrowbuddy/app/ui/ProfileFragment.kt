@@ -29,13 +29,15 @@ import com.borrowbuddy.app.model.ExchangeItem
 import com.borrowbuddy.app.model.ExchangeRepository
 import com.borrowbuddy.app.model.ExchangeStatus
 import com.borrowbuddy.app.model.ExchangeType
+import com.borrowbuddy.app.model.ItemRepository
 import com.borrowbuddy.app.model.NotificationRepository
 import com.borrowbuddy.app.model.StudentProfile
 import com.borrowbuddy.app.model.StudentProfileRepository
 import com.borrowbuddy.app.util.ActivityHelper
+import com.borrowbuddy.app.util.ItemPhotoHelper
+import com.bumptech.glide.Glide
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.google.firebase.auth.FirebaseAuth
-import com.google.firebase.firestore.FirebaseFirestore
 
 class ProfileFragment : Fragment() {
 
@@ -43,18 +45,60 @@ class ProfileFragment : Fragment() {
     private val binding get() = _binding!!
 
     private val auth by lazy { FirebaseAuth.getInstance() }
-    private val firestore by lazy { FirebaseFirestore.getInstance() }
+
+    private var renderedAvatarKey: String? = null
+    private var renderedProfileSignature: ProfileRenderSignature? = null
+    private var renderedListingsSignature: List<ListingRenderSignature>? = null
+    private var renderedActivitySignature: List<ActivityRenderSignature>? = null
+
+    private data class ProfileRenderSignature(
+        val fullName: String,
+        val email: String,
+        val department: String,
+        val yearSemester: String,
+        val college: String,
+        val bio: String
+    )
+
+    private data class ListingRenderSignature(
+        val id: String,
+        val title: String,
+        val category: String,
+        val priceLabel: String,
+        val isAvailable: Boolean,
+        val primaryImageUrl: String,
+        val drawableRes: Int
+    )
+
+    private data class ActivityRenderSignature(
+        val id: String,
+        val status: ExchangeStatus,
+        val date: String,
+        val imageUri: String,
+        val drawableRes: Int
+    )
 
     private val profileChangeListener: (StudentProfile) -> Unit = {
-        if (_binding != null) {
-            loadProfileData()
-            populateMyListings()
+        val mainLooper = android.os.Looper.getMainLooper()
+        if (android.os.Looper.myLooper() == mainLooper) {
+            if (_binding != null && isAdded) {
+                loadProfileData()
+                populateMyListings()
+            }
+        } else {
+            activity?.runOnUiThread {
+                if (_binding != null && isAdded) {
+                    loadProfileData()
+                    populateMyListings()
+                }
+            }
         }
     }
 
     private val exchangeChangeListener: () -> Unit = {
         activity?.runOnUiThread {
-            if (_binding != null) {
+            if (_binding != null && isAdded) {
+                populateMyListings()
                 populateMyActivity()
             }
         }
@@ -83,42 +127,59 @@ class ProfileFragment : Fragment() {
 
     override fun onResume() {
         super.onResume()
+        loadProfileData()
+        populateMyListings()
         populateMyActivity()
     }
 
     // =========================================================================
-    // SECTION A: Profile Identity Header
+    // SECTION A: Profile Identity Header (Pure UI rendering only)
     // =========================================================================
     private fun loadProfileData() {
-        val profile = StudentProfileRepository.getCurrentUserProfile()
+        if (_binding == null) return
+        val profile = StudentProfileRepository.getCurrentUserProfileFast()
         val user = auth.currentUser
         val email = user?.email?.ifBlank { profile.email } ?: profile.email
 
-        binding.tvProfileName.text = profile.fullName
-        binding.tvProfileEmail.text = email
-        binding.tvProfileDept.text = "${profile.department} • ${profile.yearSemester}"
-        binding.tvProfileUniversity.text = profile.college
+        val profileSignature = ProfileRenderSignature(
+            fullName = profile.fullName,
+            email = email,
+            department = profile.department,
+            yearSemester = profile.yearSemester,
+            college = profile.college,
+            bio = profile.bio
+        )
+        if (profileSignature != renderedProfileSignature) {
+            renderedProfileSignature = profileSignature
+            binding.tvProfileName.text = profile.fullName
+            binding.tvProfileEmail.text = email
+            binding.tvProfileDept.text = "${profile.department} • ${profile.yearSemester}"
+            binding.tvProfileUniversity.text = profile.college
 
-        if (profile.bio.isNotBlank()) {
-            binding.tvProfileBio.visibility = View.VISIBLE
-            binding.tvProfileBio.text = "\"${profile.bio}\""
-        } else {
-            binding.tvProfileBio.visibility = View.GONE
+            if (profile.bio.isNotBlank()) {
+                binding.tvProfileBio.visibility = View.VISIBLE
+                binding.tvProfileBio.text = "\"${profile.bio}\""
+            } else {
+                binding.tvProfileBio.visibility = View.GONE
+            }
         }
 
-        // Render profile photo or initials avatar
-        com.borrowbuddy.app.util.AvatarHelper.loadAvatar(
-            requireContext(),
-            profile.photoUri,
-            binding.ivProfileAvatar,
-            binding.tvProfileInitials,
-            profile.fullName,
-            targetSizeDp = 54,
-            uid = user?.uid ?: profile.id
-        )
-
-        // Sync with Firebase if present
-        StudentProfileRepository.syncWithFirebase(user)
+        // Only reload avatar if identity, photo URI, or local avatar presence changed
+        val resolvedUid = user?.uid ?: profile.id
+        val localAvatarPath = com.borrowbuddy.app.util.AvatarHelper.getLocalProfilePhotoPath(requireContext(), resolvedUid).orEmpty()
+        val avatarKey = "$resolvedUid|${profile.photoUri}|$localAvatarPath|${profile.fullName}"
+        if (avatarKey != renderedAvatarKey) {
+            renderedAvatarKey = avatarKey
+            com.borrowbuddy.app.util.AvatarHelper.loadAvatar(
+                requireContext(),
+                profile.photoUri,
+                binding.ivProfileAvatar,
+                binding.tvProfileInitials,
+                profile.fullName,
+                targetSizeDp = 54,
+                uid = resolvedUid
+            )
+        }
     }
 
     private fun updateInitials(name: String) {
@@ -134,10 +195,27 @@ class ProfileFragment : Fragment() {
     // SECTION C: My Listings
     // =========================================================================
     private fun populateMyListings() {
-        val container = binding.layoutMyListingsContainer
-        container.removeAllViews()
-
+        if (_binding == null) return
         val items = StudentProfileRepository.getCurrentUserItems()
+        val signature = items.map { item ->
+            ListingRenderSignature(
+                id = item.id,
+                title = item.title,
+                category = item.category,
+                priceLabel = item.priceLabel,
+                isAvailable = ExchangeRepository.isItemAvailable(item.id),
+                primaryImageUrl = item.primaryImageUrl,
+                drawableRes = item.drawableRes
+            )
+        }
+        if (signature == renderedListingsSignature) {
+            return
+        }
+        renderedListingsSignature = signature
+
+        val container = binding.layoutMyListingsContainer
+        clearContainerGlideTargets(container, R.id.ivItemThumb)
+        container.removeAllViews()
 
         if (items.isEmpty()) {
             binding.layoutListingsEmptyState.visibility = View.VISIBLE
@@ -148,31 +226,37 @@ class ProfileFragment : Fragment() {
         binding.layoutListingsEmptyState.visibility = View.GONE
         binding.layoutAddListingRow.visibility = View.VISIBLE
 
-        val inflater = LayoutInflater.from(requireContext())
+        val ctx = requireContext()
+        val inflater = LayoutInflater.from(ctx)
+        val availColor = ContextCompat.getColor(ctx, R.color.brand_navy)
+        val lentColor = ContextCompat.getColor(ctx, R.color.brand_blue)
+        val dividerColor = ContextCompat.getColor(ctx, R.color.border_light)
+
         items.forEachIndexed { index, item ->
             val rowBinding = ItemProfileListingBinding.inflate(inflater, container, false)
             rowBinding.tvItemTitle.text = item.title
             rowBinding.tvItemCategoryAndPrice.text = "${item.category} • ${item.priceLabel}"
-            val isAvail = com.borrowbuddy.app.model.ExchangeRepository.isItemAvailable(item.id)
+            val isAvail = signature[index].isAvailable
             if (isAvail) {
                 rowBinding.tvItemStatus.text = "Available"
                 rowBinding.tvItemStatus.setBackgroundResource(R.drawable.bg_badge_free)
-                rowBinding.tvItemStatus.setTextColor(ContextCompat.getColor(requireContext(), R.color.brand_navy))
+                rowBinding.tvItemStatus.setTextColor(availColor)
             } else {
                 rowBinding.tvItemStatus.text = "Lent Out"
                 rowBinding.tvItemStatus.setBackgroundResource(R.drawable.bg_badge_active)
-                rowBinding.tvItemStatus.setTextColor(ContextCompat.getColor(requireContext(), R.color.brand_blue))
+                rowBinding.tvItemStatus.setTextColor(lentColor)
             }
 
-            if (item.drawableRes != 0) {
-                rowBinding.ivItemThumb.setImageResource(item.drawableRes)
-            } else {
-                rowBinding.ivItemThumb.setImageResource(R.drawable.bg_image_fallback)
-            }
+            ItemPhotoHelper.loadItemPhoto(
+                context = ctx,
+                imageView = rowBinding.ivItemThumb,
+                item = item,
+                targetSizeDp = 48
+            )
 
             rowBinding.root.setOnClickListener {
                 Toast.makeText(
-                    requireContext(),
+                    ctx,
                     "${item.title} (${if (isAvail) "Available" else "Lent Out"})",
                     Toast.LENGTH_SHORT
                 ).show()
@@ -182,14 +266,14 @@ class ProfileFragment : Fragment() {
 
             // Add divider between items
             if (index < items.size - 1) {
-                val divider = View(requireContext()).apply {
+                val divider = View(ctx).apply {
                     layoutParams = LinearLayout.LayoutParams(
                         LinearLayout.LayoutParams.MATCH_PARENT,
                         1
                     ).apply {
                         setMargins(0, 4, 0, 4)
                     }
-                    setBackgroundColor(ContextCompat.getColor(context, R.color.border_light))
+                    setBackgroundColor(dividerColor)
                 }
                 container.addView(divider)
             }
@@ -200,12 +284,35 @@ class ProfileFragment : Fragment() {
     // SECTION D: My Activity (Recent Activity - Latest 4 Items)
     // =========================================================================
     private fun populateMyActivity() {
+        if (_binding == null) return
+        val allExchanges = ExchangeRepository.getAll()
+        val displayActivities = if (allExchanges.isEmpty()) {
+            emptyList()
+        } else {
+            allExchanges.sortedByDescending {
+                ActivityHelper.parseActivityTimestamp(ActivityHelper.getActivityDate(it))
+            }.take(4)
+        }
+
+        val activitySignature = displayActivities.map { exchange ->
+            ActivityRenderSignature(
+                id = exchange.id,
+                status = exchange.status,
+                date = ActivityHelper.getActivityDate(exchange),
+                imageUri = exchange.imageUri,
+                drawableRes = exchange.drawableRes
+            )
+        }
+        if (activitySignature == renderedActivitySignature) {
+            return
+        }
+        renderedActivitySignature = activitySignature
+
         val container = binding.layoutMyActivityContainer
+        clearContainerGlideTargets(container, R.id.ivActivityThumb)
         container.removeAllViews()
 
-        val allExchanges = ExchangeRepository.getAll()
-
-        if (allExchanges.isEmpty()) {
+        if (displayActivities.isEmpty()) {
             binding.btnViewAllActivity.visibility = View.GONE
             binding.layoutActivityEmptyState.visibility = View.VISIBLE
             container.visibility = View.GONE
@@ -216,43 +323,33 @@ class ProfileFragment : Fragment() {
         binding.layoutActivityEmptyState.visibility = View.GONE
         container.visibility = View.VISIBLE
 
-        // Sort newest activities first and display a maximum of 4 latest activities
-        val sortedActivities = allExchanges.sortedByDescending {
-            ActivityHelper.parseActivityTimestamp(ActivityHelper.getActivityDate(it))
-        }
-        val displayActivities = sortedActivities.take(4)
+        val ctx = requireContext()
+        val inflater = LayoutInflater.from(ctx)
+        val thumbPx = (44 * ctx.resources.displayMetrics.density).toInt().coerceAtLeast(48)
 
-        val inflater = LayoutInflater.from(requireContext())
         displayActivities.forEachIndexed { index, exchange ->
             val rowBinding = ItemProfileActivityBinding.inflate(inflater, container, false)
 
             rowBinding.tvActivityItemTitle.text = exchange.title
             rowBinding.tvActivityDescription.text = ActivityHelper.getActivityDescription(exchange)
-            rowBinding.tvActivityDate.text = ActivityHelper.getActivityDate(exchange)
+            rowBinding.tvActivityDate.text = activitySignature[index].date
 
-            // Thumbnail / Category Icon
-            var imageLoaded = false
+            // Thumbnail / Category Icon loaded asynchronously (never sync setImageURI on main thread)
             if (exchange.imageUri.isNotBlank()) {
+                rowBinding.ivActivityThumb.visibility = View.VISIBLE
+                rowBinding.layoutFallback.visibility = View.GONE
                 try {
-                    rowBinding.ivActivityThumb.setImageURI(Uri.parse(exchange.imageUri))
-                    rowBinding.ivActivityThumb.visibility = View.VISIBLE
-                    rowBinding.layoutFallback.visibility = View.GONE
-                    imageLoaded = true
+                    Glide.with(ctx)
+                        .load(exchange.imageUri)
+                        .override(thumbPx, thumbPx)
+                        .placeholder(R.drawable.bg_image_fallback)
+                        .error(if (exchange.drawableRes != 0) exchange.drawableRes else R.drawable.bg_image_fallback)
+                        .into(rowBinding.ivActivityThumb)
                 } catch (_: Exception) {
-                    imageLoaded = false
+                    bindActivityFallback(rowBinding, exchange)
                 }
-            }
-
-            if (!imageLoaded) {
-                if (exchange.drawableRes != 0) {
-                    rowBinding.ivActivityThumb.setImageResource(exchange.drawableRes)
-                    rowBinding.ivActivityThumb.visibility = View.VISIBLE
-                    rowBinding.layoutFallback.visibility = View.GONE
-                } else {
-                    rowBinding.ivActivityThumb.visibility = View.GONE
-                    rowBinding.layoutFallback.visibility = View.VISIBLE
-                    rowBinding.ivFallbackIcon.setImageResource(ActivityHelper.getCategoryIcon(exchange.category))
-                }
+            } else {
+                bindActivityFallback(rowBinding, exchange)
             }
 
             // Divider: hide for last displayed activity
@@ -271,6 +368,28 @@ class ProfileFragment : Fragment() {
             }
 
             container.addView(rowBinding.root)
+        }
+    }
+
+    private fun bindActivityFallback(rowBinding: ItemProfileActivityBinding, exchange: ExchangeItem) {
+        if (exchange.drawableRes != 0) {
+            rowBinding.ivActivityThumb.setImageResource(exchange.drawableRes)
+            rowBinding.ivActivityThumb.visibility = View.VISIBLE
+            rowBinding.layoutFallback.visibility = View.GONE
+        } else {
+            rowBinding.ivActivityThumb.visibility = View.GONE
+            rowBinding.layoutFallback.visibility = View.VISIBLE
+            rowBinding.ivFallbackIcon.setImageResource(ActivityHelper.getCategoryIcon(exchange.category))
+        }
+    }
+
+    private fun clearContainerGlideTargets(container: LinearLayout, imageViewId: Int) {
+        val ctx = context ?: return
+        for (i in 0 until container.childCount) {
+            val img = container.getChildAt(i).findViewById<android.widget.ImageView>(imageViewId)
+            if (img != null) {
+                ItemPhotoHelper.clearGlide(ctx, img)
+            }
         }
     }
 
@@ -366,6 +485,7 @@ class ProfileFragment : Fragment() {
                     // 1. Clear user-specific in-memory session caches and state
                     val appContext = requireContext().applicationContext
                     StudentProfileRepository.clearSession(appContext)
+                    ItemRepository.clearSession()
                     ExchangeRepository.clearSession()
                     NotificationRepository.clearSession(appContext)
 
@@ -393,6 +513,15 @@ class ProfileFragment : Fragment() {
         super.onDestroyView()
         StudentProfileRepository.removeProfileChangeListener(profileChangeListener)
         ExchangeRepository.unregisterListener(exchangeChangeListener)
+        _binding?.let { b ->
+            clearContainerGlideTargets(b.layoutMyListingsContainer, R.id.ivItemThumb)
+            clearContainerGlideTargets(b.layoutMyActivityContainer, R.id.ivActivityThumb)
+            context?.let { ctx -> ItemPhotoHelper.clearGlide(ctx, b.ivProfileAvatar) }
+        }
+        renderedAvatarKey = null
+        renderedProfileSignature = null
+        renderedListingsSignature = null
+        renderedActivitySignature = null
         _binding = null
     }
 }

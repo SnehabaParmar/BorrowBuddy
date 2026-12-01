@@ -7,10 +7,10 @@ import android.view.ViewGroup
 import android.widget.Toast
 import com.borrowbuddy.app.R
 import com.borrowbuddy.app.databinding.FragmentBottomSheetPostRequestBinding
+import com.borrowbuddy.app.model.CampusRequestRepository
 import com.borrowbuddy.app.model.GlanceRequest
 import com.google.android.material.bottomsheet.BottomSheetDialogFragment
 import com.google.firebase.auth.FirebaseAuth
-import com.google.firebase.firestore.FirebaseFirestore
 
 class PostRequestBottomSheetFragment(
     private val onRequestPosted: (GlanceRequest) -> Unit
@@ -20,7 +20,6 @@ class PostRequestBottomSheetFragment(
     private val binding get() = _binding!!
 
     private val auth by lazy { FirebaseAuth.getInstance() }
-    private val firestore by lazy { FirebaseFirestore.getInstance() }
 
     override fun onCreateView(
         inflater: LayoutInflater,
@@ -56,7 +55,12 @@ class PostRequestBottomSheetFragment(
         }
 
         val user = auth.currentUser
-        val displayName = user?.displayName
+        if (user == null || user.uid.isBlank()) {
+            Toast.makeText(requireContext(), "Please sign in to broadcast a request", Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        val displayName = user.displayName
         val userName = if (!displayName.isNullOrBlank()) {
             displayName.split(" ").firstOrNull() ?: displayName
         } else {
@@ -64,37 +68,41 @@ class PostRequestBottomSheetFragment(
         }
         val avatarLetter = userName.firstOrNull()?.toString()?.uppercase() ?: "S"
 
-        val currentUid = user?.uid ?: "user_current"
-
+        val now = System.currentTimeMillis()
         val glanceRequest = GlanceRequest(
+            id = "",
             name = userName,
             location = location,
             item = item,
             avatarLetter = avatarLetter,
-            requesterUid = currentUid
+            state = CampusRequestRepository.STATE_ACTIVE,
+            createdAt = now,
+            requesterUid = user.uid
         )
 
-        // Try writing to Firestore requests collection gracefully
-        try {
-            val reqMap = hashMapOf(
-                "userName" to userName,
-                "location" to location,
-                "item" to item,
-                "avatarLetter" to avatarLetter,
-                "uid" to (user?.uid ?: ""),
-                "createdAt" to System.currentTimeMillis()
-            )
-            firestore.collection("campus_requests").add(reqMap)
-        } catch (_: Exception) {}
+        binding.btnBroadcastRequest.isEnabled = false
+        binding.btnBroadcastRequest.text = "Broadcasting..."
 
-        Toast.makeText(
-            requireContext(),
-            "Request broadcasted! It now appears in the live Glance banner.",
-            Toast.LENGTH_LONG
-        ).show()
-
-        onRequestPosted(glanceRequest)
-        dismiss()
+        CampusRequestRepository.createRequest(glanceRequest) { success, createdRequest, errorMsg ->
+            if (!isAdded || _binding == null) return@createRequest
+            if (success && createdRequest != null) {
+                Toast.makeText(
+                    requireContext(),
+                    "Request broadcasted! It now appears in the live Glance banner.",
+                    Toast.LENGTH_LONG
+                ).show()
+                onRequestPosted(createdRequest)
+                dismiss()
+            } else {
+                binding.btnBroadcastRequest.isEnabled = true
+                binding.btnBroadcastRequest.text = "Broadcast Request"
+                Toast.makeText(
+                    requireContext(),
+                    errorMsg ?: "Failed to broadcast request. Please try again.",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+        }
     }
 
     override fun onDestroyView() {

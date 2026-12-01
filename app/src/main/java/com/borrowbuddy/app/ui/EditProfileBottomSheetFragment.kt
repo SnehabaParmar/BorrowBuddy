@@ -1,6 +1,5 @@
 package com.borrowbuddy.app.ui
 
-import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Bundle
 import android.text.Editable
@@ -17,8 +16,13 @@ import com.borrowbuddy.app.model.StudentProfileRepository
 import com.borrowbuddy.app.util.AvatarHelper
 import com.borrowbuddy.app.util.CloudinaryConfig
 import com.borrowbuddy.app.util.CloudinaryUploader
+import com.bumptech.glide.Glide
 import com.google.android.material.bottomsheet.BottomSheetDialogFragment
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
 
 class EditProfileBottomSheetFragment : BottomSheetDialogFragment() {
 
@@ -34,21 +38,20 @@ class EditProfileBottomSheetFragment : BottomSheetDialogFragment() {
     private val pickPhotoLauncher = registerForActivityResult(
         ActivityResultContracts.PickVisualMedia()
     ) { uri: Uri? ->
-        if (uri != null) {
+        if (uri != null && _binding != null && isAdded) {
             pendingSelectedUri = uri
             photoRemoved = false
-            // Immediately render circular preview
-            try {
-                val inputStream = requireContext().contentResolver.openInputStream(uri)
-                val bitmap = BitmapFactory.decodeStream(inputStream)
-                inputStream?.close()
-                if (bitmap != null) {
-                    binding.ivEditAvatarPhoto.setImageBitmap(bitmap)
-                    binding.ivEditAvatarPhoto.visibility = View.VISIBLE
-                    binding.tvEditAvatarInitials.visibility = View.GONE
-                    binding.btnRemovePhoto.visibility = View.VISIBLE
-                }
-            } catch (_: Exception) {}
+            // Asynchronously decode, downsample, and circle-crop preview via Glide off the main thread
+            val density = resources.displayMetrics.density
+            val previewPx = (64 * density).toInt().coerceAtLeast(96)
+            binding.ivEditAvatarPhoto.visibility = View.VISIBLE
+            binding.tvEditAvatarInitials.visibility = View.INVISIBLE
+            binding.btnRemovePhoto.visibility = View.VISIBLE
+            Glide.with(this)
+                .load(uri)
+                .override(previewPx, previewPx)
+                .circleCrop()
+                .into(binding.ivEditAvatarPhoto)
         }
     }
 
@@ -203,10 +206,11 @@ class EditProfileBottomSheetFragment : BottomSheetDialogFragment() {
                         }
 
                         if (success) {
-                            // Only after successful Firestore commit, delete the local avatar file
+                            // Only after successful Firestore commit, delete the local avatar file and refresh listeners
                             if (activeUid != null) {
                                 AvatarHelper.deleteProfilePhoto(requireContext(), activeUid)
                             }
+                            StudentProfileRepository.notifyProfileRefreshed()
                             AvatarHelper.clearGlide(requireContext(), binding.ivEditAvatarPhoto)
                             binding.ivEditAvatarPhoto.setImageDrawable(null)
                             binding.ivEditAvatarPhoto.visibility = View.GONE
@@ -231,69 +235,93 @@ class EditProfileBottomSheetFragment : BottomSheetDialogFragment() {
                     }
                 }
             } else if (pendingSelectedUri != null && activeUid != null) {
-                // 2. Photo Upload: Compress locally and upload to Cloudinary using unsigned preset
+                // 2. Photo Upload: Compress locally on IO dispatcher and upload to Cloudinary using unsigned preset
+                val selectedUri = pendingSelectedUri!!
+                val appContext = requireContext().applicationContext
                 viewLifecycleOwner.lifecycleScope.launch {
                     binding.btnSaveProfile.text = "Uploading photo..."
-                    val tempUploadFile = AvatarHelper.prepareUploadFileFromUri(requireContext(), pendingSelectedUri!!)
-                    if (tempUploadFile == null) {
-                        binding.btnSaveProfile.isEnabled = true
-                        binding.btnCancelEdit.isEnabled = true
-                        binding.btnSaveProfile.text = "Save Changes"
-                        Toast.makeText(requireContext(), "Unable to process selected image.", Toast.LENGTH_SHORT).show()
-                        return@launch
-                    }
-
-                    val uploadResult = CloudinaryUploader.uploadImage(
-                        file = tempUploadFile,
-                        preset = CloudinaryConfig.PROFILE_UPLOAD_PRESET
-                    )
-                    tempUploadFile.delete() // Clean up temporary cache file
-
-                    if (uploadResult.isFailure) {
-                        binding.btnSaveProfile.isEnabled = true
-                        binding.btnCancelEdit.isEnabled = true
-                        binding.btnSaveProfile.text = "Save Changes"
-                        val errorDetail = uploadResult.exceptionOrNull()?.message ?: "Upload failed"
-                        Toast.makeText(requireContext(), "Photo upload failed: $errorDetail", Toast.LENGTH_LONG).show()
-                        return@launch
-                    }
-
-                    // Active account validation: ensure account hasn't switched during network call
-                    val currentUidNow = com.google.firebase.auth.FirebaseAuth.getInstance().currentUser?.uid
-                    if (currentUidNow != activeUid) {
-                        binding.btnSaveProfile.isEnabled = true
-                        binding.btnCancelEdit.isEnabled = true
-                        binding.btnSaveProfile.text = "Save Changes"
-                        return@launch
-                    }
-
-                    val uploadedPhotoUrl = uploadResult.getOrThrow().secureUrl
-                    // Save local cached copy for fast local access
-                    AvatarHelper.saveProfilePhotoFromUri(requireContext(), pendingSelectedUri!!, activeUid)
-
-                    binding.btnSaveProfile.text = "Saving profile..."
-                    StudentProfileRepository.updateCurrentUserProfile(
-                        name = name,
-                        college = college,
-                        department = department,
-                        yearSemester = yearSemester,
-                        bio = bio,
-                        photoUri = uploadedPhotoUrl
-                    ) { success ->
-                        if (isAdded) {
-                            binding.btnSaveProfile.isEnabled = true
-                            binding.btnCancelEdit.isEnabled = true
-                            binding.btnSaveProfile.text = "Save Changes"
-                            if (success) {
-                                Toast.makeText(requireContext(), "Profile updated successfully", Toast.LENGTH_SHORT).show()
-                                dismiss()
-                            } else {
-                                Toast.makeText(
-                                    requireContext(),
-                                    "Failed to save profile. Please check your network connection.",
-                                    Toast.LENGTH_LONG
-                                ).show()
+                    var tempUploadFile: File? = null
+                    try {
+                        tempUploadFile = withContext(Dispatchers.IO) {
+                            AvatarHelper.prepareUploadFileFromUri(appContext, selectedUri)
+                        }
+                        if (tempUploadFile == null) {
+                            if (_binding != null && isAdded) {
+                                binding.btnSaveProfile.isEnabled = true
+                                binding.btnCancelEdit.isEnabled = true
+                                binding.btnSaveProfile.text = "Save Changes"
+                                Toast.makeText(requireContext(), "Unable to process selected image.", Toast.LENGTH_SHORT).show()
                             }
+                            return@launch
+                        }
+
+                        val uploadResult = CloudinaryUploader.uploadImage(
+                            file = tempUploadFile,
+                            preset = CloudinaryConfig.PROFILE_UPLOAD_PRESET
+                        )
+
+                        if (uploadResult.isFailure) {
+                            if (_binding != null && isAdded) {
+                                binding.btnSaveProfile.isEnabled = true
+                                binding.btnCancelEdit.isEnabled = true
+                                binding.btnSaveProfile.text = "Save Changes"
+                                val errorDetail = uploadResult.exceptionOrNull()?.message ?: "Upload failed"
+                                Toast.makeText(requireContext(), "Photo upload failed: $errorDetail", Toast.LENGTH_LONG).show()
+                            }
+                            return@launch
+                        }
+
+                        // Active account validation: ensure account hasn't switched during network call
+                        val currentUidNow = com.google.firebase.auth.FirebaseAuth.getInstance().currentUser?.uid
+                        if (currentUidNow != activeUid) {
+                            if (_binding != null && isAdded) {
+                                binding.btnSaveProfile.isEnabled = true
+                                binding.btnCancelEdit.isEnabled = true
+                                binding.btnSaveProfile.text = "Save Changes"
+                            }
+                            return@launch
+                        }
+
+                        val uploadedPhotoUrl = uploadResult.getOrThrow().secureUrl
+                        // Save local cached copy directly from prepared JPEG (no second gallery decode needed)
+                        withContext(Dispatchers.IO) {
+                            AvatarHelper.savePreparedAvatarFile(appContext, tempUploadFile, activeUid)
+                                ?: AvatarHelper.saveProfilePhotoFromUri(appContext, selectedUri, activeUid)
+                        }
+
+                        if (_binding == null || !isAdded) return@launch
+                        binding.btnSaveProfile.text = "Saving profile..."
+                        StudentProfileRepository.updateCurrentUserProfile(
+                            name = name,
+                            college = college,
+                            department = department,
+                            yearSemester = yearSemester,
+                            bio = bio,
+                            photoUri = uploadedPhotoUrl
+                        ) { success ->
+                            if (_binding != null && isAdded) {
+                                binding.btnSaveProfile.isEnabled = true
+                                binding.btnCancelEdit.isEnabled = true
+                                binding.btnSaveProfile.text = "Save Changes"
+                                if (success) {
+                                    Toast.makeText(requireContext(), "Profile updated successfully", Toast.LENGTH_SHORT).show()
+                                    dismiss()
+                                } else {
+                                    Toast.makeText(
+                                        requireContext(),
+                                        "Failed to save profile. Please check your network connection.",
+                                        Toast.LENGTH_LONG
+                                    ).show()
+                                }
+                            }
+                        }
+                    } finally {
+                        withContext(NonCancellable + Dispatchers.IO) {
+                            try {
+                                if (tempUploadFile != null && tempUploadFile.exists()) {
+                                    tempUploadFile.delete()
+                                }
+                            } catch (_: Exception) {}
                         }
                     }
                 }
@@ -342,6 +370,9 @@ class EditProfileBottomSheetFragment : BottomSheetDialogFragment() {
 
     override fun onDestroyView() {
         super.onDestroyView()
+        _binding?.let { b ->
+            context?.let { ctx -> AvatarHelper.clearGlide(ctx, b.ivEditAvatarPhoto) }
+        }
         _binding = null
     }
 }

@@ -36,15 +36,23 @@ class StudentProfileActivity : AppCompatActivity() {
     private var profile: StudentProfile? = null
     private val availableListings = mutableListOf<CampusItem>()
     private lateinit var itemsAdapter: CampusItemAdapter
+    private var renderedAvatarKey: String? = null
+    private var fetchedRemoteListingsUid: String? = null
+    private var remoteListingsFetchInFlightUid: String? = null
 
     private val profileChangeListener: (StudentProfile) -> Unit = { updatedProfile ->
         if (!isFinishing && !isDestroyed) {
-            if (studentId == "user_current" ||
+            val myUid = try { FirebaseAuth.getInstance().currentUser?.uid } catch (_: Exception) { null }
+            val isSelf = studentId == "user_current" ||
+                (myUid != null && studentId == myUid) ||
                 updatedProfile.id == studentId ||
-                (studentName != null && updatedProfile.fullName.equals(studentName, ignoreCase = true))
-            ) {
+                (studentId == null && studentName != null && updatedProfile.fullName.equals(studentName, ignoreCase = true))
+
+            if (isSelf) {
                 runOnUiThread {
-                    loadProfile()
+                    if (!isFinishing && !isDestroyed) {
+                        loadProfile(allowRemoteListingsFetch = false)
+                    }
                 }
             }
         }
@@ -94,11 +102,11 @@ class StudentProfileActivity : AppCompatActivity() {
         StudentProfileRepository.removeProfileChangeListener(profileChangeListener)
     }
 
-    private fun loadProfile() {
+    private fun loadProfile(allowRemoteListingsFetch: Boolean = true) {
         // 1. Try resolving strictly from repository (logged in user or seeded catalog)
         val resolved = StudentProfileRepository.getPublicStudentProfile(studentId, studentName)
         if (resolved != null) {
-            bindProfile(resolved)
+            bindProfile(resolved, allowRemoteListingsFetch)
             return
         }
 
@@ -107,7 +115,7 @@ class StudentProfileActivity : AppCompatActivity() {
             StudentProfileRepository.fetchPublicProfileFromFirestore(studentId) { remoteProfile ->
                 if (!isFinishing && !isDestroyed) {
                     if (remoteProfile != null) {
-                        bindProfile(remoteProfile)
+                        bindProfile(remoteProfile, allowRemoteListingsFetch)
                     } else {
                         Toast.makeText(this, "Student profile is unavailable", Toast.LENGTH_SHORT).show()
                         finish()
@@ -121,20 +129,24 @@ class StudentProfileActivity : AppCompatActivity() {
         }
     }
 
-    private fun bindProfile(p: StudentProfile) {
+    private fun bindProfile(p: StudentProfile, allowRemoteListingsFetch: Boolean = true) {
         profile = p
         with(binding) {
             // 1. Identity Header
             tvStudentName.text = p.fullName
-            com.borrowbuddy.app.util.AvatarHelper.loadAvatar(
-                this@StudentProfileActivity,
-                p.photoUri,
-                ivStudentAvatar,
-                tvStudentAvatar,
-                p.fullName,
-                targetSizeDp = 56,
-                uid = p.id
-            )
+            val avatarKey = "${p.id}|${p.photoUri}|${p.fullName}"
+            if (avatarKey != renderedAvatarKey) {
+                renderedAvatarKey = avatarKey
+                com.borrowbuddy.app.util.AvatarHelper.loadAvatar(
+                    this@StudentProfileActivity,
+                    p.photoUri,
+                    ivStudentAvatar,
+                    tvStudentAvatar,
+                    p.fullName,
+                    targetSizeDp = 56,
+                    uid = p.id
+                )
+            }
             tvStudentDept.text = "${p.department} • ${p.yearSemester}"
             tvStudentCollege.text = p.college
 
@@ -162,19 +174,33 @@ class StudentProfileActivity : AppCompatActivity() {
             )
             itemsAdapter.notifyDataSetChanged()
 
-            // If viewing a remote campus peer with a real UID, fetch their listings from Firestore
+            // If viewing a remote campus peer with a real UID, fetch their listings from Firestore once per peer
             val targetUid = studentId ?: p.id
-            val myUid = FirebaseAuth.getInstance().currentUser?.uid
-            if (targetUid.isNotBlank() && !targetUid.startsWith("mock_") && targetUid != "user_current" && targetUid != myUid) {
+            val myUid = try { FirebaseAuth.getInstance().currentUser?.uid } catch (_: Exception) { null }
+            if (allowRemoteListingsFetch &&
+                targetUid.isNotBlank() &&
+                !targetUid.startsWith("mock_") &&
+                targetUid != "user_current" &&
+                targetUid != myUid &&
+                fetchedRemoteListingsUid != targetUid &&
+                remoteListingsFetchInFlightUid != targetUid
+            ) {
+                remoteListingsFetchInFlightUid = targetUid
                 StudentProfileRepository.fetchItemsForStudentFromFirestore(targetUid) { remoteItems ->
-                    if (!isFinishing && !isDestroyed && remoteItems.isNotEmpty()) {
-                        availableListings.clear()
-                        availableListings.addAll(remoteItems)
-                        itemsAdapter.notifyDataSetChanged()
-                        tvStatListingsCount.text = "${availableListings.size}"
-                        tvListingsHeading.text = "Available Listings (${availableListings.size})"
-                        rvStudentListings.visibility = View.VISIBLE
-                        layoutEmptyListings.visibility = View.GONE
+                    if (remoteListingsFetchInFlightUid == targetUid) {
+                        remoteListingsFetchInFlightUid = null
+                    }
+                    if (!isFinishing && !isDestroyed) {
+                        fetchedRemoteListingsUid = targetUid
+                        if (remoteItems.isNotEmpty()) {
+                            availableListings.clear()
+                            availableListings.addAll(remoteItems)
+                            itemsAdapter.notifyDataSetChanged()
+                            tvStatListingsCount.text = "${availableListings.size}"
+                            tvListingsHeading.text = "Available Listings (${availableListings.size})"
+                            rvStudentListings.visibility = View.VISIBLE
+                            layoutEmptyListings.visibility = View.GONE
+                        }
                     }
                 }
             }

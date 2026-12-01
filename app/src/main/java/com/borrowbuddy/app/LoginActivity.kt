@@ -121,6 +121,7 @@ class LoginActivity : AppCompatActivity() {
 
                     // Reset previous in-memory caches to prepare clean state for newly logged-in account
                     com.borrowbuddy.app.model.StudentProfileRepository.clearSession(applicationContext)
+                    com.borrowbuddy.app.model.ItemRepository.clearSession()
                     com.borrowbuddy.app.model.ExchangeRepository.clearSession()
                     com.borrowbuddy.app.model.NotificationRepository.clearSession(applicationContext)
 

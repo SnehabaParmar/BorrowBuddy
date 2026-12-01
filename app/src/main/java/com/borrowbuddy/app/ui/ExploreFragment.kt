@@ -6,8 +6,7 @@ import android.text.TextWatcher
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
-import android.widget.LinearLayout
-import android.widget.TextView
+import android.widget.Toast
 import androidx.core.content.ContextCompat
 import androidx.fragment.app.Fragment
 import androidx.recyclerview.widget.GridLayoutManager
@@ -17,23 +16,26 @@ import com.borrowbuddy.app.adapter.CampusItemAdapter
 import com.borrowbuddy.app.adapter.TrendingItemAdapter
 import com.borrowbuddy.app.databinding.FragmentExploreBinding
 import com.borrowbuddy.app.model.CampusItem
-import com.google.firebase.firestore.FirebaseFirestore
-import com.google.firebase.firestore.Query
+import com.borrowbuddy.app.model.ItemRepository
+import com.google.firebase.firestore.ListenerRegistration
 
 class ExploreFragment : Fragment() {
 
     private var _binding: FragmentExploreBinding? = null
     private val binding get() = _binding!!
 
-    private val firestore by lazy { FirebaseFirestore.getInstance() }
-
-    // Master dataset across entire campus marketplace
+    // Master dataset across entire campus marketplace (backed by ItemRepository shared Firestore listener)
     private val allExploreItems = mutableListOf<CampusItem>()
     private val displayedItems = mutableListOf<CampusItem>()
     private val trendingItems = mutableListOf<CampusItem>()
 
     private lateinit var itemAdapter: CampusItemAdapter
     private lateinit var trendingAdapter: TrendingItemAdapter
+
+    private var feedRegistration: ListenerRegistration? = null
+    private var isFeedLoading: Boolean = true
+    private var feedError: Exception? = null
+    private var lastToastErrorMessage: String? = null
 
     // Search and filter criteria state
     private var searchQuery: String = ""
@@ -57,7 +59,9 @@ class ExploreFragment : Fragment() {
         setupCategoryTiles()
         setupQuickFilterChips()
         setupFilterSheet()
-        loadExploreItems()
+        syncQuickChipsUI()
+        updateCategoryTilesUI()
+        observeExploreItems()
     }
 
     private fun setupRecyclerViews() {
@@ -84,9 +88,16 @@ class ExploreFragment : Fragment() {
             adapter = trendingAdapter
         }
 
-        // Empty state reset button
+        // Empty / Error state action button
         binding.btnResetSearchAndFilter.setOnClickListener {
-            resetAllFilters()
+            if (feedError != null && allExploreItems.isEmpty()) {
+                isFeedLoading = true
+                feedError = null
+                applyFiltersAndSort(forceAdapterRefresh = false)
+                ItemRepository.refreshSharedFeed()
+            } else {
+                resetAllFilters()
+            }
         }
 
         // Reset category view all button
@@ -264,7 +275,9 @@ class ExploreFragment : Fragment() {
         binding.chipFilterSheetTrigger.setOnClickListener(openSheetListener)
     }
 
-    private fun applyFiltersAndSort() {
+    private fun applyFiltersAndSort(forceAdapterRefresh: Boolean = true) {
+        if (_binding == null) return
+
         var result = allExploreItems.filter { item ->
             // 1. Search Query Filter
             val matchesQuery = if (searchQuery.isBlank()) {
@@ -325,16 +338,24 @@ class ExploreFragment : Fragment() {
                 result.sortedByDescending { extractRatingValue(it.rating) }
             }
             ExploreSortOption.RECENTLY_ADDED -> {
-                result // Natural recent order
+                result.sortedByDescending { it.createdAt }
             }
         }
 
-        displayedItems.clear()
-        displayedItems.addAll(result)
-        itemAdapter.notifyDataSetChanged()
+        if (forceAdapterRefresh || result != displayedItems) {
+            displayedItems.clear()
+            displayedItems.addAll(result)
+            itemAdapter.notifyDataSetChanged()
+        }
 
         // Update count badge & section title
-        binding.tvItemsCountBadge.text = "${displayedItems.size} Available"
+        binding.tvItemsCountBadge.text = if (isFeedLoading && allExploreItems.isEmpty()) {
+            "Loading..."
+        } else {
+            "${displayedItems.size} Available"
+        }
+
+        val showTrending = searchQuery.isBlank() && selectedCategory == null && trendingItems.isNotEmpty()
         if (searchQuery.isNotBlank()) {
             binding.tvAllListingsTitle.text = "Search Results (\"$searchQuery\")"
             binding.layoutTrendingSection.visibility = View.GONE
@@ -343,16 +364,47 @@ class ExploreFragment : Fragment() {
             binding.layoutTrendingSection.visibility = View.GONE
         } else {
             binding.tvAllListingsTitle.text = "All Campus Listings"
-            binding.layoutTrendingSection.visibility = View.VISIBLE
+            binding.layoutTrendingSection.visibility = if (showTrending) View.VISIBLE else View.GONE
         }
 
-        // Empty state visibility
-        if (displayedItems.isEmpty()) {
-            binding.rvExploreItems.visibility = View.GONE
-            binding.layoutEmptyState.visibility = View.VISIBLE
-        } else {
-            binding.rvExploreItems.visibility = View.VISIBLE
-            binding.layoutEmptyState.visibility = View.GONE
+        // Loading / Error / Empty state visibility
+        when {
+            isFeedLoading && allExploreItems.isEmpty() -> {
+                binding.layoutLoadingState.visibility = View.VISIBLE
+                binding.rvExploreItems.visibility = View.GONE
+                binding.layoutEmptyState.visibility = View.GONE
+            }
+            feedError != null && allExploreItems.isEmpty() -> {
+                binding.layoutLoadingState.visibility = View.GONE
+                binding.rvExploreItems.visibility = View.GONE
+                binding.layoutEmptyState.visibility = View.VISIBLE
+                binding.tvEmptyTitle.text = "Unable to load campus items"
+                binding.tvEmptySubtitle.text = "Please check your internet connection and try again."
+                binding.btnResetSearchAndFilter.visibility = View.VISIBLE
+                binding.btnResetSearchAndFilter.text = "Retry"
+            }
+            allExploreItems.isEmpty() -> {
+                binding.layoutLoadingState.visibility = View.GONE
+                binding.rvExploreItems.visibility = View.GONE
+                binding.layoutEmptyState.visibility = View.VISIBLE
+                binding.tvEmptyTitle.text = "No listings available yet"
+                binding.tvEmptySubtitle.text = "Items listed by campus students will appear here."
+                binding.btnResetSearchAndFilter.visibility = View.GONE
+            }
+            displayedItems.isEmpty() -> {
+                binding.layoutLoadingState.visibility = View.GONE
+                binding.rvExploreItems.visibility = View.GONE
+                binding.layoutEmptyState.visibility = View.VISIBLE
+                binding.tvEmptyTitle.text = "No campus items found"
+                binding.tvEmptySubtitle.text = "Try adjusting your keywords, switching categories, or clearing active filters."
+                binding.btnResetSearchAndFilter.visibility = View.VISIBLE
+                binding.btnResetSearchAndFilter.text = "Reset All Filters"
+            }
+            else -> {
+                binding.layoutLoadingState.visibility = View.GONE
+                binding.rvExploreItems.visibility = View.VISIBLE
+                binding.layoutEmptyState.visibility = View.GONE
+            }
         }
     }
 
@@ -383,259 +435,48 @@ class ExploreFragment : Fragment() {
         applyFiltersAndSort()
     }
 
-    private fun loadExploreItems() {
-        val defaultItems = listOf(
-            CampusItem(
-                id = "e1",
-                title = "Scientific Calculator",
-                description = "CASIO fx-991EX for engineering maths and statistics exams.",
-                category = "TECH",
-                priceLabel = "FREE",
-                isFree = true,
-                pickupSpot = "Main Library • 2m",
-                ownerName = "Priya Patel",
-                ownerUid = "u1",
-                rating = "★ 5.0",
-                drawableRes = R.drawable.item_calculator,
-                department = "IMSc.IT",
-                condition = "Like New",
-                maxDuration = "Up to 3 days",
-                securityDeposit = "None",
-                completedLends = 18,
-                ownerCourse = "IMSc.IT Sem 4"
-            ),
-            CampusItem(
-                id = "e2",
-                title = "Type-C Multiport Dongle",
-                description = "USB-C to HDMI adapter for presentations & project demos.",
-                category = "TECH",
-                priceLabel = "₹20/day",
-                isFree = false,
-                pickupSpot = "IMBA Block • 5m",
-                ownerName = "Rahul Sharma",
-                ownerUid = "u2",
-                rating = "★ 4.9",
-                drawableRes = R.drawable.item_dongle,
-                department = "IMBA",
-                condition = "Pristine",
-                maxDuration = "Up to 2 days",
-                securityDeposit = "₹100 (Refundable)",
-                completedLends = 24,
-                ownerCourse = "IMBA Sem 3"
-            ),
-            CampusItem(
-                id = "e3",
-                title = "DSA in Java Notes",
-                description = "Comprehensive handwritten notes on trees, graphs, and DP.",
-                category = "BOOKS",
-                priceLabel = "FREE",
-                isFree = true,
-                pickupSpot = "Reading Hall • 10m",
-                ownerName = "Aman Verma",
-                ownerUid = "u3",
-                rating = "★ 5.0",
-                drawableRes = R.drawable.item_notes,
-                department = "IMSc.IT",
-                condition = "Handwritten • Complete",
-                maxDuration = "Up to 7 days",
-                securityDeposit = "None",
-                completedLends = 32,
-                ownerCourse = "IMSc.IT Sem 6"
-            ),
-            CampusItem(
-                id = "e4",
-                title = "Arduino Uno Kit",
-                description = "Microcontroller robotics starter lab set with sensors and wires.",
-                category = "LAB",
-                priceLabel = "₹30/day",
-                isFree = false,
-                pickupSpot = "Tech Lab 2 • 8m",
-                ownerName = "Sneha Joshi",
-                ownerUid = "u4",
-                rating = "★ 4.8",
-                drawableRes = R.drawable.item_arduino,
-                department = "IMSc.IT",
-                condition = "Fully Working",
-                maxDuration = "Up to 5 days",
-                securityDeposit = "College ID",
-                completedLends = 12,
-                ownerCourse = "IMSc.IT Sem 4"
-            ),
-            CampusItem(
-                id = "e5",
-                title = "White Lab Coat",
-                description = "Clean white cotton lab coat size M for chemistry & biotech labs.",
-                category = "LAB",
-                priceLabel = "FREE",
-                isFree = true,
-                pickupSpot = "Science Block • 12m",
-                ownerName = "Karan Shah",
-                ownerUid = "u5",
-                rating = "★ 4.7",
-                drawableRes = R.drawable.item_lab_coat,
-                department = "IMBA",
-                condition = "Freshly Washed",
-                maxDuration = "Up to 1 day",
-                securityDeposit = "None",
-                completedLends = 15,
-                ownerCourse = "IMBA Sem 2"
-            ),
-            CampusItem(
-                id = "e6",
-                title = "DSLR Tripod Stand",
-                description = "Adjustable camera tripod with 360-degree ball mount.",
-                category = "EVENT",
-                priceLabel = "₹50/day",
-                isFree = false,
-                pickupSpot = "Campus Canteen • 4m",
-                ownerName = "Ananya Mehta",
-                ownerUid = "u6",
-                rating = "★ 4.9",
-                drawableRes = R.drawable.item_tripod,
-                department = "IMBA",
-                condition = "Excellent",
-                maxDuration = "Up to 2 days",
-                securityDeposit = "₹200 (Refundable)",
-                completedLends = 9,
-                ownerCourse = "IMBA Sem 4"
-            ),
-            CampusItem(
-                id = "e7",
-                title = "Braided Charging Cables",
-                description = "1.5m quick charge cables for fast charging between lectures.",
-                category = "TECH",
-                priceLabel = "FREE",
-                isFree = true,
-                pickupSpot = "Campus Canteen • 4m",
-                ownerName = "Dev Patel",
-                ownerUid = "u7",
-                rating = "★ 5.0",
-                drawableRes = R.drawable.item_cables,
-                department = "IMSc.IT",
-                condition = "Good",
-                maxDuration = "Up to 4 hours",
-                securityDeposit = "None",
-                completedLends = 28,
-                ownerCourse = "IMSc.IT Sem 4"
-            ),
-            CampusItem(
-                id = "e8",
-                title = "DBMS 7th Edition",
-                description = "Silberschatz Database Concepts textbook for semester studies.",
-                category = "BOOKS",
-                priceLabel = "FREE",
-                isFree = true,
-                pickupSpot = "Main Library • 2m",
-                ownerName = "Meera Desai",
-                ownerUid = "u8",
-                rating = "★ 4.9",
-                drawableRes = R.drawable.item_dbms_book,
-                department = "IMSc.IT",
-                condition = "Crisp Pages",
-                maxDuration = "Up to 5 days",
-                securityDeposit = "None",
-                completedLends = 19,
-                ownerCourse = "IMSc.IT Sem 4"
-            ),
-            CampusItem(
-                id = "e9",
-                title = "Yonex Badminton Set",
-                description = "Rackets and shuttles ready for play on university badminton courts.",
-                category = "SPORTS",
-                priceLabel = "₹15/day",
-                isFree = false,
-                pickupSpot = "Sports Ground • 10m",
-                ownerName = "Rohan V.",
-                ownerUid = "u9",
-                rating = "★ 4.9",
-                drawableRes = R.drawable.item_badminton,
-                department = "IMBA",
-                condition = "Great Tension",
-                maxDuration = "Up to 1 day",
-                securityDeposit = "None",
-                completedLends = 11,
-                ownerCourse = "IMBA Sem 1"
-            ),
-            CampusItem(
-                id = "e10",
-                title = "Wireless Presentation Clicker",
-                description = "2.4GHz slide changer with red laser for department presentations.",
-                category = "EVENT",
-                priceLabel = "FREE",
-                isFree = true,
-                pickupSpot = "Clock Tower • 12m",
-                ownerName = "Kavita R.",
-                ownerUid = "u10",
-                rating = "★ 5.0",
-                drawableRes = R.drawable.item_clicker,
-                department = "IMSc.IT",
-                condition = "New Batteries",
-                maxDuration = "Up to 1 day",
-                securityDeposit = "None",
-                completedLends = 14,
-                ownerCourse = "IMSc.IT Sem 4"
-            )
-        )
+    private fun observeExploreItems() {
+        feedRegistration?.remove()
+        feedRegistration = ItemRepository.observeAllItems { state ->
+            if (_binding == null || !isAdded) return@observeAllItems
 
-        val userItems = com.borrowbuddy.app.model.StudentProfileRepository.getCurrentUserItems()
-        val combinedItems = mutableListOf<CampusItem>()
-        combinedItems.addAll(userItems)
-        val remainingDefaults = defaultItems.filter { defaultItem ->
-            userItems.none { it.id == defaultItem.id || (it.title == defaultItem.title && it.ownerName == defaultItem.ownerName) }
-        }
-        combinedItems.addAll(remainingDefaults)
+            isFeedLoading = state.isLoading
+            feedError = state.error
 
-        allExploreItems.clear()
-        allExploreItems.addAll(combinedItems)
+            val availableRemote = state.items.filter { it.isAvailable }
+            val itemsChanged = availableRemote != allExploreItems
+            if (itemsChanged) {
+                allExploreItems.clear()
+                allExploreItems.addAll(availableRemote)
 
-        // Populate popular/trending items (items with rating 5.0 or 4.9 & high completed lends)
-        trendingItems.clear()
-        trendingItems.addAll(combinedItems.filter { it.rating.contains("5.0") || it.rating.contains("4.9") }.take(5))
-        trendingAdapter.notifyDataSetChanged()
-
-        syncQuickChipsUI()
-        updateCategoryTilesUI()
-        applyFiltersAndSort()
-
-        // Fetch from Firestore (kept non-blocking so mock data always functions cleanly)
-        firestore.collection("items")
-            .orderBy("createdAt", Query.Direction.DESCENDING)
-            .get()
-            .addOnSuccessListener { snapshot ->
-                if (_binding != null && !snapshot.isEmpty) {
-                    val remoteItems = mutableListOf<CampusItem>()
-                    for (doc in snapshot.documents) {
-                        val item = CampusItem(
-                            id = doc.id,
-                            title = doc.getString("title").orEmpty(),
-                            description = doc.getString("description").orEmpty(),
-                            category = doc.getString("category") ?: "TECH",
-                            priceLabel = doc.getString("priceLabel") ?: "FREE",
-                            isFree = doc.getBoolean("isFree") ?: true,
-                            pickupSpot = doc.getString("pickupSpot") ?: "Campus Library",
-                            ownerName = doc.getString("ownerName") ?: "Student",
-                            ownerUid = doc.getString("ownerUid").orEmpty(),
-                            rating = doc.getString("rating") ?: "★ 5.0",
-                            imageUri = doc.getString("imageUri").orEmpty(),
-                            department = doc.getString("department") ?: "IMSc.IT",
-                            createdAt = doc.getLong("createdAt") ?: 0L
-                        )
-                        if (item.title.isNotEmpty()) {
-                            remoteItems.add(item)
-                        }
-                    }
-                    if (remoteItems.isNotEmpty()) {
-                        allExploreItems.clear()
-                        allExploreItems.addAll(remoteItems)
-                        allExploreItems.addAll(defaultItems)
-                        applyFiltersAndSort()
-                    }
+                val nextTrending = availableRemote
+                    .filter { it.rating.contains("5.0") || it.rating.contains("4.9") }
+                    .take(5)
+                if (nextTrending != trendingItems) {
+                    trendingItems.clear()
+                    trendingItems.addAll(nextTrending)
+                    trendingAdapter.notifyDataSetChanged()
                 }
             }
+
+            if (state.error != null && allExploreItems.isNotEmpty()) {
+                val msg = state.error.localizedMessage ?: "Failed to refresh listings"
+                if (msg != lastToastErrorMessage) {
+                    lastToastErrorMessage = msg
+                    Toast.makeText(requireContext(), "Unable to refresh listings: $msg", Toast.LENGTH_SHORT).show()
+                }
+            } else if (state.error == null) {
+                lastToastErrorMessage = null
+            }
+
+            applyFiltersAndSort(forceAdapterRefresh = itemsChanged)
+        }
     }
 
     override fun onDestroyView() {
         super.onDestroyView()
+        feedRegistration?.remove()
+        feedRegistration = null
         _binding = null
     }
 }

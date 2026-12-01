@@ -34,18 +34,47 @@ service cloud.firestore {
 
       // Users can only update their own public profile matching their authenticated UID
       // Strict field whitelist based on public profile schema
-      // Clients cannot change isVerifiedCampusStudent from false to true
+      // Clients cannot modify or remove isVerifiedCampusStudent during updates
       allow update: if request.auth != null && request.auth.uid == userId
                     && request.resource.data.keys().hasOnly(['uid', 'fullName', 'college', 'department', 'yearSemester', 'bio', 'photoUri', 'isVerifiedCampusStudent'])
                     && !('email' in request.resource.data)
                     && !('accountStatus' in request.resource.data)
                     && !('password' in request.resource.data)
-                    && (!('isVerifiedCampusStudent' in request.resource.data) 
-                        || request.resource.data.isVerifiedCampusStudent == resource.data.get('isVerifiedCampusStudent', false) 
-                        || request.resource.data.isVerifiedCampusStudent == false);
+                    && !('isVerifiedCampusStudent' in request.resource.data.diff(resource.data).affectedKeys())
+                    && request.resource.data.get('isVerifiedCampusStudent', false) == resource.data.get('isVerifiedCampusStudent', false);
 
       // Prevent deletion of public student profiles from mobile clients
       allow delete: if false;
+    }
+
+    function isBorrowerCancellingActiveExchange(itemId, exchangeId) {
+      return exists(/databases/$(database)/documents/exchanges/$(exchangeId))
+          && get(/databases/$(database)/documents/exchanges/$(exchangeId)).data.itemId == itemId
+          && get(/databases/$(database)/documents/exchanges/$(exchangeId)).data.borrowerUid == request.auth.uid
+          && get(/databases/$(database)/documents/exchanges/$(exchangeId)).data.status in ['ACCEPTED', 'HANDOVER_PENDING']
+          && getAfter(/databases/$(database)/documents/exchanges/$(exchangeId)).data.status == 'CANCELLED';
+    }
+
+    function isExchangeNotificationPair(exchangeId, senderUid, recipientUid) {
+      return exists(/databases/$(database)/documents/exchanges/$(exchangeId))
+          && ((get(/databases/$(database)/documents/exchanges/$(exchangeId)).data.ownerUid == senderUid
+                && get(/databases/$(database)/documents/exchanges/$(exchangeId)).data.borrowerUid == recipientUid)
+              || (get(/databases/$(database)/documents/exchanges/$(exchangeId)).data.borrowerUid == senderUid
+                && get(/databases/$(database)/documents/exchanges/$(exchangeId)).data.ownerUid == recipientUid));
+    }
+
+    function isOwnerCompletionNotification(notificationId, data) {
+      return data.recipientUid == request.auth.uid
+          && data.senderUid == request.auth.uid
+          && data.id == notificationId
+          && notificationId == ('notif_' + data.exchangeId + '_COMPLETED_OWNER')
+          && data.type == 'RETURN_UPDATE'
+          && data.title == 'Lend Completed'
+          && data.targetCategory == 'HISTORY'
+          && data.targetExchangeType == 'LEND'
+          && exists(/databases/$(database)/documents/exchanges/$(data.exchangeId))
+          && get(/databases/$(database)/documents/exchanges/$(data.exchangeId)).data.ownerUid == request.auth.uid
+          && get(/databases/$(database)/documents/exchanges/$(data.exchangeId)).data.status == 'COMPLETED';
     }
 
     // 3. Campus Items: items/{itemId}
@@ -56,8 +85,24 @@ service cloud.firestore {
       // Authenticated students can list/lend items under their authenticated UID
       allow create: if request.auth != null && request.resource.data.ownerUid == request.auth.uid;
 
-      // Only the item owner can update or delete their item listing
-      allow update, delete: if request.auth != null && resource.data.ownerUid == request.auth.uid;
+      // Owner can update without changing ownerUid; borrower can atomically restore availability
+      // ONLY in the same transaction that cancels their active accepted/handover-pending exchange
+      allow update: if request.auth != null && (
+        (resource.data.ownerUid == request.auth.uid
+          && request.resource.data.ownerUid == resource.data.ownerUid)
+        ||
+        (request.resource.data.ownerUid == resource.data.ownerUid
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['isAvailable', 'activeExchangeId', 'updatedAt'])
+          && resource.data.isAvailable == false
+          && request.resource.data.isAvailable == true
+          && resource.data.activeExchangeId is string
+          && resource.data.activeExchangeId.size() > 0
+          && request.resource.data.activeExchangeId == ''
+          && isBorrowerCancellingActiveExchange(itemId, resource.data.activeExchangeId))
+      );
+
+      // Only the item owner can delete their item listing
+      allow delete: if request.auth != null && resource.data.ownerUid == request.auth.uid;
     }
 
     // 4. Campus Requests: campus_requests/{requestId}
@@ -68,8 +113,119 @@ service cloud.firestore {
       // Authenticated students can broadcast help requests under their authenticated UID
       allow create: if request.auth != null && request.resource.data.uid == request.auth.uid;
 
-      // Only the requester can update or delete their help request
-      allow update, delete: if request.auth != null && resource.data.uid == request.auth.uid;
+      // Only the requester can update (without reassigning uid) or delete their help request
+      allow update: if request.auth != null
+                    && resource.data.uid == request.auth.uid
+                    && request.resource.data.uid == resource.data.uid;
+
+      allow delete: if request.auth != null && resource.data.uid == request.auth.uid;
+    }
+
+    // 5. Borrow Exchanges: exchanges/{exchangeId}
+    match /exchanges/{exchangeId} {
+      // Only the borrower or the item owner can read an exchange
+      allow read: if request.auth != null
+                  && (resource.data.ownerUid == request.auth.uid
+                      || resource.data.borrowerUid == request.auth.uid);
+
+      // Authenticated students can submit an initial borrow request for someone else's existing item
+      allow create: if request.auth != null
+                    && request.resource.data.borrowerUid == request.auth.uid
+                    && request.resource.data.ownerUid is string
+                    && request.resource.data.ownerUid.size() > 0
+                    && request.resource.data.ownerUid != request.auth.uid
+                    && request.resource.data.itemId is string
+                    && request.resource.data.itemId.size() > 0
+                    && request.resource.data.status == 'AWAITING_RESPONSE'
+                    && request.resource.data.currentStepIndex == 1
+                    && request.resource.data.pin is string
+                    && request.resource.data.pin.size() == 4
+                    && !('handoverVerifiedPin' in request.resource.data)
+                    && !('handoverVerificationMethod' in request.resource.data)
+                    && exists(/databases/$(database)/documents/items/$(request.resource.data.itemId))
+                    && get(/databases/$(database)/documents/items/$(request.resource.data.itemId)).data.ownerUid == request.resource.data.ownerUid;
+
+      // Only authorized exchange participants can execute valid status transitions;
+      // immutable fields (PIN, participants, itemId, pricing, schedule, notes) cannot change;
+      // only the owner may transition to BORROWED and must submit verified PIN & method matching stored PIN
+      allow update: if request.auth != null
+                    && (resource.data.ownerUid == request.auth.uid
+                        || resource.data.borrowerUid == request.auth.uid)
+                    && request.resource.data.ownerUid == resource.data.ownerUid
+                    && request.resource.data.borrowerUid == resource.data.borrowerUid
+                    && request.resource.data.itemId == resource.data.itemId
+                    && request.resource.data.pin == resource.data.pin
+                    && (
+                      (request.resource.data.status == 'BORROWED'
+                        && request.resource.data.diff(resource.data).affectedKeys()
+                            .hasOnly(['status', 'currentStepIndex', 'updatedAt', 'handoverDate', 'handoverVerifiedPin', 'handoverVerificationMethod'])
+                        && (!('handoverDate' in request.resource.data.diff(resource.data).affectedKeys())
+                            || resource.data.get('handoverDate', '') == '')
+                        && resource.data.pin is string
+                        && resource.data.pin.size() == 4
+                        && 'handoverVerifiedPin' in request.resource.data.diff(resource.data).affectedKeys()
+                        && 'handoverVerificationMethod' in request.resource.data.diff(resource.data).affectedKeys()
+                        && request.resource.data.handoverVerifiedPin is string
+                        && request.resource.data.handoverVerifiedPin == resource.data.pin
+                        && request.resource.data.handoverVerificationMethod in ['QR_SCAN', 'MANUAL_OTP'])
+                      ||
+                      (request.resource.data.status != 'BORROWED'
+                        && request.resource.data.diff(resource.data).affectedKeys()
+                            .hasOnly(['status', 'currentStepIndex', 'updatedAt']))
+                    )
+                    && (
+                      (resource.data.ownerUid == request.auth.uid
+                        && ((resource.data.status == 'AWAITING_RESPONSE'
+                              && ((request.resource.data.status == 'HANDOVER_PENDING' && request.resource.data.currentStepIndex == 3)
+                                  || (request.resource.data.status == 'DECLINED' && request.resource.data.currentStepIndex == 1)))
+                            || (resource.data.status in ['ACCEPTED', 'HANDOVER_PENDING']
+                              && request.resource.data.status == 'BORROWED'
+                              && request.resource.data.currentStepIndex == 4)
+                            || (resource.data.status == 'RETURN_PENDING'
+                              && request.resource.data.status == 'COMPLETED'
+                              && request.resource.data.currentStepIndex == 7)))
+                      ||
+                      (resource.data.borrowerUid == request.auth.uid
+                        && ((resource.data.status in ['AWAITING_RESPONSE', 'ACCEPTED', 'HANDOVER_PENDING']
+                              && request.resource.data.status == 'CANCELLED'
+                              && request.resource.data.currentStepIndex == 1)
+                            || (resource.data.status in ['BORROWED', 'OVERDUE']
+                              && request.resource.data.status == 'RETURN_PENDING'
+                              && request.resource.data.currentStepIndex == 5)))
+                    );
+
+      allow delete: if false;
+    }
+
+    // 6. Notifications: notifications/{notificationId}
+    match /notifications/{notificationId} {
+      // Only the intended recipient student can read their notifications
+      allow read: if request.auth != null
+                  && resource.data.recipientUid == request.auth.uid;
+
+      // Exchange participants can generate an unread notification for their counterparty,
+      // and the exchange owner can generate their own Lend Completed notification once COMPLETED
+      allow create: if request.auth != null
+                    && request.resource.data.senderUid == request.auth.uid
+                    && request.resource.data.recipientUid is string
+                    && request.resource.data.recipientUid.size() > 0
+                    && request.resource.data.isRead == false
+                    && request.resource.data.exchangeId is string
+                    && request.resource.data.exchangeId.size() > 0
+                    && (
+                      (request.resource.data.recipientUid != request.auth.uid
+                        && isExchangeNotificationPair(request.resource.data.exchangeId, request.auth.uid, request.resource.data.recipientUid))
+                      ||
+                      isOwnerCompletionNotification(notificationId, request.resource.data)
+                    );
+
+      // Only the recipient can mark their notification as read without modifying any other fields
+      allow update: if request.auth != null
+                    && resource.data.recipientUid == request.auth.uid
+                    && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['isRead'])
+                    && request.resource.data.isRead == true;
+
+      allow delete: if false;
     }
 
     // Default deny: Block all other unauthorized access

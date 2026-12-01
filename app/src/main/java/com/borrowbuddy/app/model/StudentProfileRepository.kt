@@ -23,8 +23,180 @@ object StudentProfileRepository {
     // Thread-safe listener collection
     private val profileChangeListeners = CopyOnWriteArrayList<(StudentProfile) -> Unit>()
 
+    // Synchronization locks and in-flight coalescing state
+    private val syncLock = Any()
+    private val itemsLock = Any()
+
+    @Volatile
+    private var syncInFlightUid: String? = null
+
+    @Volatile
+    private var lastSyncedUid: String? = null
+
+    @Volatile
+    private var syncGeneration: Long = 0L
+
     // In-memory cache for remote public student profiles
     private val cachedPublicProfiles = ConcurrentHashMap<String, StudentProfile>()
+
+    /**
+     * Lightweight abstraction over Firestore profile & listing reads so production
+     * coalescing, generation checks, and listener notifications can be unit-tested on JVM.
+     */
+    internal data class SyncUserDocument(
+        val email: String = "",
+        val name: String = "",
+        val college: String? = null,
+        val department: String? = null,
+        val yearSemester: String? = null,
+        val bio: String? = null
+    )
+
+    internal data class SyncPublicProfileDocument(
+        val exists: Boolean,
+        val fullName: String = "",
+        val college: String = "",
+        val department: String = "",
+        val yearSemester: String = "",
+        val bio: String = "",
+        val photoUri: String = "",
+        val isVerifiedCampusStudent: Boolean = false
+    )
+
+    internal interface ProfileUpdateBackend {
+        fun getActiveUid(): String?
+        fun commitProfileUpdate(
+            uid: String,
+            publicUpdates: Map<String, Any>,
+            userUpdates: Map<String, Any>,
+            onSuccess: () -> Unit,
+            onFailure: () -> Unit
+        )
+    }
+
+    private val defaultUpdateBackend: ProfileUpdateBackend by lazy {
+        object : ProfileUpdateBackend {
+            override fun getActiveUid(): String? = try {
+                FirebaseAuth.getInstance().currentUser?.uid
+            } catch (_: Exception) {
+                null
+            }
+
+            override fun commitProfileUpdate(
+                uid: String,
+                publicUpdates: Map<String, Any>,
+                userUpdates: Map<String, Any>,
+                onSuccess: () -> Unit,
+                onFailure: () -> Unit
+            ) {
+                val firestore = FirebaseFirestore.getInstance()
+                val batch = firestore.batch()
+                val publicRef = firestore.collection("public_profiles").document(uid)
+                val userRef = firestore.collection("users").document(uid)
+                batch.set(publicRef, publicUpdates, SetOptions.merge())
+                batch.set(userRef, userUpdates, SetOptions.merge())
+                batch.commit()
+                    .addOnSuccessListener { onSuccess() }
+                    .addOnFailureListener { onFailure() }
+            }
+        }
+    }
+
+    internal interface ProfileSyncBackend {
+        fun getActiveUid(): String?
+        fun fetchUserDoc(uid: String, onSuccess: (SyncUserDocument?) -> Unit, onFailure: () -> Unit)
+        fun fetchPublicProfileDoc(uid: String, onSuccess: (SyncPublicProfileDocument) -> Unit, onFailure: () -> Unit)
+        fun saveMigratedPublicProfile(uid: String, data: Map<String, Any>)
+        fun fetchOwnedItems(uid: String, onSuccess: (List<CampusItem>) -> Unit, onFailure: () -> Unit)
+    }
+
+    private val defaultSyncBackend: ProfileSyncBackend by lazy {
+        object : ProfileSyncBackend {
+            override fun getActiveUid(): String? = try {
+                FirebaseAuth.getInstance().currentUser?.uid
+            } catch (_: Exception) {
+                null
+            }
+
+            override fun fetchUserDoc(
+                uid: String,
+                onSuccess: (SyncUserDocument?) -> Unit,
+                onFailure: () -> Unit
+            ) {
+                FirebaseFirestore.getInstance().collection("users").document(uid).get()
+                    .addOnSuccessListener { doc ->
+                        if (doc.exists()) {
+                            onSuccess(
+                                SyncUserDocument(
+                                    email = doc.getString("email").orEmpty(),
+                                    name = doc.getString("name").orEmpty(),
+                                    college = doc.getString("college"),
+                                    department = doc.getString("department"),
+                                    yearSemester = doc.getString("yearSemester"),
+                                    bio = doc.getString("bio")
+                                )
+                            )
+                        } else {
+                            onSuccess(null)
+                        }
+                    }
+                    .addOnFailureListener { onFailure() }
+            }
+
+            override fun fetchPublicProfileDoc(
+                uid: String,
+                onSuccess: (SyncPublicProfileDocument) -> Unit,
+                onFailure: () -> Unit
+            ) {
+                FirebaseFirestore.getInstance().collection("public_profiles").document(uid).get()
+                    .addOnSuccessListener { pubDoc ->
+                        if (pubDoc.exists()) {
+                            onSuccess(
+                                SyncPublicProfileDocument(
+                                    exists = true,
+                                    fullName = pubDoc.getString("fullName").orEmpty(),
+                                    college = pubDoc.getString("college").orEmpty(),
+                                    department = pubDoc.getString("department").orEmpty(),
+                                    yearSemester = pubDoc.getString("yearSemester").orEmpty(),
+                                    bio = pubDoc.getString("bio").orEmpty(),
+                                    photoUri = pubDoc.getString("photoUri").orEmpty(),
+                                    isVerifiedCampusStudent = pubDoc.getBoolean("isVerifiedCampusStudent") ?: false
+                                )
+                            )
+                        } else {
+                            onSuccess(SyncPublicProfileDocument(exists = false))
+                        }
+                    }
+                    .addOnFailureListener { onFailure() }
+            }
+
+            override fun saveMigratedPublicProfile(uid: String, data: Map<String, Any>) {
+                FirebaseFirestore.getInstance().collection("public_profiles").document(uid)
+                    .set(data, SetOptions.merge())
+            }
+
+            override fun fetchOwnedItems(
+                uid: String,
+                onSuccess: (List<CampusItem>) -> Unit,
+                onFailure: () -> Unit
+            ) {
+                FirebaseFirestore.getInstance().collection("items")
+                    .whereEqualTo("ownerUid", uid)
+                    .get()
+                    .addOnSuccessListener { snapshot ->
+                        val remoteItems = mutableListOf<CampusItem>()
+                        for (doc in snapshot.documents) {
+                            val item = ItemRepository.docToCampusItem(doc) ?: docToCampusItem(doc)
+                            if (item != null) {
+                                remoteItems.add(item)
+                            }
+                        }
+                        onSuccess(remoteItems)
+                    }
+                    .addOnFailureListener { onFailure() }
+            }
+        }
+    }
 
     // =========================================================================
     // 1. Logged-in Student Central Profile (Single Source of Truth)
@@ -480,6 +652,36 @@ object StudentProfileRepository {
     }
 
     /**
+     * Fast snapshot of the logged-in student's profile without recalculating exchange counts.
+     * Ideal for UI screens (like ProfileFragment) that do not display lend/borrow counters.
+     */
+    fun getCurrentUserProfileFast(): StudentProfile = currentUserProfile.copy()
+
+    /**
+     * Builds the Firestore `public_profiles/{uid}` update payload for normal profile edits.
+     * Deliberately omits `isVerifiedCampusStudent` so client updates preserve the server value.
+     */
+    internal fun buildPublicProfileUpdateMap(
+        uid: String,
+        fullName: String,
+        college: String,
+        department: String,
+        yearSemester: String,
+        bio: String,
+        firestorePhotoUrl: String
+    ): Map<String, Any> {
+        return hashMapOf(
+            "uid" to uid,
+            "fullName" to fullName,
+            "college" to college,
+            "department" to department,
+            "yearSemester" to yearSemester,
+            "bio" to bio,
+            "photoUri" to firestorePhotoUrl
+        )
+    }
+
+    /**
      * Update the logged-in student's public and private profiles atomically using a Firestore batch write.
      * Writes to `public_profiles/{uid}` and `users/{uid}` synchronously.
      * Reports success and commits in-memory changes ONLY when the Firestore batch write succeeds.
@@ -494,6 +696,50 @@ object StudentProfileRepository {
         photoUri: String = currentUserProfile.photoUri,
         onComplete: ((Boolean) -> Unit)? = null
     ) {
+        updateCurrentUserProfileInternal(
+            name = name,
+            college = college,
+            department = department,
+            yearSemester = yearSemester,
+            bio = bio,
+            photoUri = photoUri,
+            backend = defaultUpdateBackend,
+            onComplete = onComplete
+        )
+    }
+
+    internal fun updateCurrentUserProfileForTesting(
+        name: String,
+        college: String,
+        department: String,
+        yearSemester: String,
+        bio: String,
+        photoUri: String = currentUserProfile.photoUri,
+        backend: ProfileUpdateBackend,
+        onComplete: ((Boolean) -> Unit)? = null
+    ) {
+        updateCurrentUserProfileInternal(
+            name = name,
+            college = college,
+            department = department,
+            yearSemester = yearSemester,
+            bio = bio,
+            photoUri = photoUri,
+            backend = backend,
+            onComplete = onComplete
+        )
+    }
+
+    private fun updateCurrentUserProfileInternal(
+        name: String,
+        college: String,
+        department: String,
+        yearSemester: String,
+        bio: String,
+        photoUri: String,
+        backend: ProfileUpdateBackend,
+        onComplete: ((Boolean) -> Unit)?
+    ) {
         val cleanName = name.trim()
         val cleanCollege = college.trim()
         val cleanDept = department.trim()
@@ -501,73 +747,63 @@ object StudentProfileRepository {
         val cleanBio = bio.trim()
         val cleanPhotoUri = photoUri.trim()
 
-        val user = try {
-            FirebaseAuth.getInstance().currentUser
-        } catch (_: Exception) {
-            null
-        }
-        if (user != null) {
-            val requestUid = user.uid
-
-            val firestore = FirebaseFirestore.getInstance()
-            val batch = firestore.batch()
-
-            val publicRef = firestore.collection("public_profiles").document(requestUid)
-            val userRef = firestore.collection("users").document(requestUid)
-
+        val requestUid = backend.getActiveUid()
+        if (!requestUid.isNullOrBlank()) {
             // Only persist valid HTTPS Cloudinary URLs or empty string to Cloud Firestore.
             // Local device file paths and content:// URIs are NEVER written to Cloud Firestore.
             val firestorePhotoUrl = if (cleanPhotoUri.startsWith("https://", ignoreCase = true)) cleanPhotoUri else ""
 
-            val publicUpdates = hashMapOf<String, Any>(
-                "uid" to requestUid,
-                "fullName" to cleanName,
-                "college" to cleanCollege,
-                "department" to cleanDept,
-                "yearSemester" to cleanYearSem,
-                "bio" to cleanBio,
-                "photoUri" to firestorePhotoUrl,
-                "isVerifiedCampusStudent" to false
+            val publicUpdates = buildPublicProfileUpdateMap(
+                uid = requestUid,
+                fullName = cleanName,
+                college = cleanCollege,
+                department = cleanDept,
+                yearSemester = cleanYearSem,
+                bio = cleanBio,
+                firestorePhotoUrl = firestorePhotoUrl
             )
-            batch.set(publicRef, publicUpdates, SetOptions.merge())
 
             val userUpdates = hashMapOf<String, Any>(
                 "name" to cleanName,
                 "profileImage" to firestorePhotoUrl
             )
-            batch.set(userRef, userUpdates, SetOptions.merge())
 
-            batch.commit()
-                .addOnSuccessListener {
-                    // Active UID Validation: Discard callback if user switched accounts or logged out
-                    val activeUid = try { FirebaseAuth.getInstance().currentUser?.uid } catch (_: Exception) { null }
-                    if (activeUid != requestUid) {
+            backend.commitProfileUpdate(
+                uid = requestUid,
+                publicUpdates = publicUpdates,
+                userUpdates = userUpdates,
+                onSuccess = {
+                    // Active UID & session generation validation: Discard callback if user switched accounts or logged out
+                    if (backend.getActiveUid() != requestUid) {
                         onComplete?.invoke(false)
-                        return@addOnSuccessListener
+                        return@commitProfileUpdate
                     }
 
-                    // Commit changes to in-memory state on confirmed write (photoUri holds local device path)
-                    currentUserProfile.fullName = cleanName
-                    currentUserProfile.college = cleanCollege
-                    currentUserProfile.department = cleanDept
-                    currentUserProfile.yearSemester = cleanYearSem
-                    currentUserProfile.bio = cleanBio
-                    currentUserProfile.photoUri = cleanPhotoUri
+                    // Commit changes to in-memory state as a fresh snapshot, preserving isVerifiedCampusStudent
+                    currentUserProfile = currentUserProfile.copy(
+                        id = requestUid,
+                        fullName = cleanName,
+                        college = cleanCollege,
+                        department = cleanDept,
+                        yearSemester = cleanYearSem,
+                        bio = cleanBio,
+                        photoUri = cleanPhotoUri
+                    )
 
                     notifyListeners()
                     onComplete?.invoke(true)
-                }
-                .addOnFailureListener {
+                },
+                onFailure = {
                     // Active UID Validation: Discard callback if user switched accounts or logged out
-                    val activeUid = try { FirebaseAuth.getInstance().currentUser?.uid } catch (_: Exception) { null }
-                    if (activeUid != requestUid) {
+                    if (backend.getActiveUid() != requestUid) {
                         onComplete?.invoke(false)
-                        return@addOnFailureListener
+                        return@commitProfileUpdate
                     }
 
                     // Failure reports false; in-memory state is NOT falsely claimed as saved
                     onComplete?.invoke(false)
                 }
+            )
         } else {
             // Offline / Unauthenticated guest session
             currentUserProfile.fullName = cleanName
@@ -588,6 +824,11 @@ object StudentProfileRepository {
      * Preserves locally saved avatar files on disk (scoped per UID).
      */
     fun clearSession(context: android.content.Context? = null) {
+        synchronized(syncLock) {
+            syncGeneration++
+            syncInFlightUid = null
+            lastSyncedUid = null
+        }
         currentUserProfile = StudentProfile(
             id = "user_current",
             fullName = "Student",
@@ -602,7 +843,9 @@ object StudentProfileRepository {
             completedBorrows = 0,
             rating = "★ 5.0"
         )
-        currentUserItems.clear()
+        synchronized(itemsLock) {
+            currentUserItems.clear()
+        }
         cachedPublicProfiles.clear()
         // Do NOT delete user's saved avatar file on logout; files are isolated on disk per UID
         notifyListeners()
@@ -612,6 +855,11 @@ object StudentProfileRepository {
      * Restore seeded mock profile state for unit tests or guest mode.
      */
     fun resetToMockDefaults() {
+        synchronized(syncLock) {
+            syncGeneration++
+            syncInFlightUid = null
+            lastSyncedUid = null
+        }
         currentUserProfile = StudentProfile(
             id = "user_current",
             fullName = "Harsh Mistry",
@@ -626,112 +874,302 @@ object StudentProfileRepository {
             completedBorrows = 0,
             rating = "★ 5.0"
         )
-        currentUserItems.clear()
-        currentUserItems.addAll(createSeedItems())
+        synchronized(itemsLock) {
+            currentUserItems.clear()
+            currentUserItems.addAll(createSeedItems())
+        }
         cachedPublicProfiles.clear()
         notifyListeners()
     }
 
     /**
-     * Sync with Firebase Auth and Firestore upon application startup.
-     * Safely reads private data from users/{uid} and public data from public_profiles/{uid}.
-     * Implements idempotent migration if public_profiles/{uid} does not exist yet.
+     * Sync with Firebase Auth and Firestore upon application startup or session start.
+     * Safely reads private data from users/{uid} and public data from public_profiles/{uid},
+     * plus the user's owned items. Coalesces duplicate simultaneous or redundant same-session
+     * sync requests for the same UID unless [forceRefresh] is true.
      */
-    fun syncWithFirebase(user: com.google.firebase.auth.FirebaseUser?) {
+    @JvmOverloads
+    fun syncWithFirebase(
+        user: com.google.firebase.auth.FirebaseUser?,
+        forceRefresh: Boolean = false
+    ) {
         if (user == null) return
-        val currentEmail = user.email.orEmpty()
-        val currentDisplayName = user.displayName?.ifBlank { "" }.orEmpty()
-        currentUserProfile = currentUserProfile.copy(
-            id = user.uid,
-            email = if (currentEmail.isNotBlank()) currentEmail else currentUserProfile.email,
-            fullName = if (currentDisplayName.isNotBlank()) currentDisplayName else currentUserProfile.fullName
+        syncAccountInternal(
+            uid = user.uid,
+            authEmail = user.email.orEmpty(),
+            authDisplayName = user.displayName?.ifBlank { "" }.orEmpty(),
+            forceRefresh = forceRefresh,
+            backend = defaultSyncBackend
         )
+    }
 
-        val firestore = FirebaseFirestore.getInstance()
+    internal fun syncAccountForTesting(
+        uid: String,
+        authEmail: String = "",
+        authDisplayName: String = "",
+        forceRefresh: Boolean = false,
+        backend: ProfileSyncBackend
+    ) {
+        syncAccountInternal(uid, authEmail, authDisplayName, forceRefresh, backend)
+    }
 
-        // 1. Load private account data from users/{uid}
-        firestore.collection("users").document(user.uid).get()
-            .addOnSuccessListener { userDoc ->
-                val activeUid = try { FirebaseAuth.getInstance().currentUser?.uid } catch (_: Exception) { null }
-                if (activeUid != user.uid) return@addOnSuccessListener
+    internal fun isSyncInFlightForTesting(uid: String): Boolean {
+        synchronized(syncLock) {
+            return syncInFlightUid == uid
+        }
+    }
 
-                val storedPrivateEmail = userDoc.getString("email").orEmpty()
-                if (storedPrivateEmail.isNotBlank()) {
-                    currentUserProfile = currentUserProfile.copy(email = storedPrivateEmail)
+    internal fun hasCompletedSyncForTesting(uid: String): Boolean {
+        synchronized(syncLock) {
+            return lastSyncedUid == uid
+        }
+    }
+
+    private fun syncAccountInternal(
+        uid: String,
+        authEmail: String,
+        authDisplayName: String,
+        forceRefresh: Boolean,
+        backend: ProfileSyncBackend
+    ) {
+        val targetUid = uid.trim()
+        if (targetUid.isEmpty()) return
+
+        val myGeneration: Long
+        synchronized(syncLock) {
+            // Coalesce duplicate simultaneous syncs for the same UID
+            if (syncInFlightUid == targetUid) {
+                return
+            }
+            // Skip redundant full re-syncs if this UID already synced cleanly in this session
+            if (!forceRefresh && lastSyncedUid == targetUid) {
+                return
+            }
+            // Supersede any in-flight sync from a previous UID / session
+            if (syncInFlightUid != null && syncInFlightUid != targetUid) {
+                syncGeneration++
+            }
+            myGeneration = syncGeneration
+            syncInFlightUid = targetUid
+        }
+
+        // Seed immediate auth metadata without carrying over another user's private/public fields
+        val preSyncProfile = currentUserProfile.copy()
+        val isSwitchingUid = currentUserProfile.id != targetUid && currentUserProfile.id != "user_current"
+        if (isSwitchingUid) {
+            synchronized(itemsLock) {
+                currentUserItems.clear()
+            }
+        }
+        val baseProfile = if (isSwitchingUid) {
+            StudentProfile(id = targetUid, rating = "★ 5.0")
+        } else {
+            currentUserProfile
+        }
+        val initialProfile = baseProfile.copy(
+            id = targetUid,
+            email = if (authEmail.isNotBlank()) authEmail else baseProfile.email,
+            fullName = if (authDisplayName.isNotBlank()) authDisplayName else baseProfile.fullName
+        )
+        if (initialProfile != currentUserProfile) {
+            currentUserProfile = initialProfile
+        }
+
+        var remainingBranches = 3
+        var userBranchSucceeded = false
+        var publicProfileBranchSucceeded = false
+        var itemsBranchSucceeded = false
+
+        var userDocResult: SyncUserDocument? = null
+        var userDocDone = false
+        var publicDocResult: SyncPublicProfileDocument? = null
+        var publicDocDone = false
+
+        fun finishSyncBranch(branchIndex: Int, succeeded: Boolean) {
+            synchronized(syncLock) {
+                if (myGeneration != syncGeneration) return
+                when (branchIndex) {
+                    0 -> userBranchSucceeded = succeeded
+                    1 -> publicProfileBranchSucceeded = succeeded
+                    2 -> itemsBranchSucceeded = succeeded
                 }
-                val storedName = userDoc.getString("name").orEmpty()
-
-                // 2. Load public profile from public_profiles/{uid}
-                firestore.collection("public_profiles").document(user.uid).get()
-                    .addOnSuccessListener { pubDoc ->
-                        val currentActiveUid = try { FirebaseAuth.getInstance().currentUser?.uid } catch (_: Exception) { null }
-                        if (currentActiveUid != user.uid) return@addOnSuccessListener
-
-                        if (pubDoc.exists()) {
-                            pubDoc.getString("fullName")?.let { if (it.isNotBlank()) currentUserProfile.fullName = it }
-                            pubDoc.getString("college")?.let { if (it.isNotBlank()) currentUserProfile.college = it }
-                            pubDoc.getString("department")?.let { if (it.isNotBlank()) currentUserProfile.department = it }
-                            pubDoc.getString("yearSemester")?.let { if (it.isNotBlank()) currentUserProfile.yearSemester = it }
-                            pubDoc.getString("bio")?.let { currentUserProfile.bio = it }
-                            val remotePhoto = pubDoc.getString("photoUri").orEmpty()
-                            if (remotePhoto.startsWith("https://", ignoreCase = true)) {
-                                currentUserProfile.photoUri = remotePhoto
-                            }
-                            notifyListeners()
-                        } else {
-                            // Safe, idempotent migration from users/{uid} to public_profiles/{uid}
-                            val initialName = if (storedName.isNotBlank()) storedName else (user.displayName ?: currentUserProfile.fullName)
-                            val initialCollege = userDoc.getString("college") ?: currentUserProfile.college
-                            val initialDept = userDoc.getString("department") ?: currentUserProfile.department
-                            val initialYearSem = userDoc.getString("yearSemester") ?: currentUserProfile.yearSemester
-                            val initialBio = userDoc.getString("bio") ?: currentUserProfile.bio
-
-                            currentUserProfile.fullName = initialName
-                            currentUserProfile.college = initialCollege
-                            currentUserProfile.department = initialDept
-                            currentUserProfile.yearSemester = initialYearSem
-                            currentUserProfile.bio = initialBio
-
-                            val migratedPublicDoc = hashMapOf<String, Any>(
-                                "uid" to user.uid,
-                                "fullName" to initialName,
-                                "college" to initialCollege,
-                                "department" to initialDept,
-                                "yearSemester" to initialYearSem,
-                                "bio" to initialBio,
-                                "photoUri" to "",
-                                "isVerifiedCampusStudent" to false
-                            )
-                            firestore.collection("public_profiles").document(user.uid)
-                                .set(migratedPublicDoc, SetOptions.merge())
-
-                            notifyListeners()
-                        }
+                remainingBranches--
+                if (remainingBranches <= 0) {
+                    if (syncInFlightUid == targetUid) {
+                        syncInFlightUid = null
                     }
+                    if (userBranchSucceeded && publicProfileBranchSucceeded && itemsBranchSucceeded) {
+                        lastSyncedUid = targetUid
+                    }
+                }
+            }
+        }
+
+        fun isCurrentRunActive(): Boolean {
+            synchronized(syncLock) {
+                if (myGeneration != syncGeneration) return false
+            }
+            return backend.getActiveUid() == targetUid
+        }
+
+        fun applyPublicProfileIfReady() {
+            val pubDoc: SyncPublicProfileDocument
+            val userDoc: SyncUserDocument?
+            val shouldWaitForUserDoc: Boolean
+            synchronized(syncLock) {
+                if (!publicDocDone) return
+                pubDoc = publicDocResult ?: return
+                shouldWaitForUserDoc = !pubDoc.exists && !userDocDone
+                if (shouldWaitForUserDoc) return
+                userDoc = userDocResult
             }
 
-        // 3. Persistent listing retrieval: load current user's published listings from Firestore items collection
-        firestore.collection("items")
-            .whereEqualTo("ownerUid", user.uid)
-            .get()
-            .addOnSuccessListener { snapshot ->
-                val activeUid = try { FirebaseAuth.getInstance().currentUser?.uid } catch (_: Exception) { null }
-                if (activeUid != user.uid) return@addOnSuccessListener
+            if (!isCurrentRunActive()) return
 
-                val remoteItems = mutableListOf<CampusItem>()
-                for (doc in snapshot.documents) {
-                    val item = ItemRepository.docToCampusItem(doc) ?: docToCampusItem(doc)
-                    if (item != null) {
-                        remoteItems.add(item)
-                    }
+            val beforeProfile = currentUserProfile.copy()
+            val updatedProfile = if (pubDoc.exists) {
+                beforeProfile.copy(
+                    fullName = pubDoc.fullName.ifBlank { beforeProfile.fullName },
+                    college = pubDoc.college.ifBlank { beforeProfile.college },
+                    department = pubDoc.department.ifBlank { beforeProfile.department },
+                    yearSemester = pubDoc.yearSemester.ifBlank { beforeProfile.yearSemester },
+                    bio = pubDoc.bio,
+                    photoUri = if (pubDoc.photoUri.startsWith("https://", ignoreCase = true)) {
+                        pubDoc.photoUri
+                    } else {
+                        beforeProfile.photoUri
+                    },
+                    isVerifiedCampusStudent = pubDoc.isVerifiedCampusStudent
+                )
+            } else {
+                val storedName = userDoc?.name.orEmpty()
+                val initialName = storedName.ifBlank {
+                    authDisplayName.ifBlank { beforeProfile.fullName }
                 }
-                currentUserItems.clear()
-                currentUserItems.addAll(remoteItems)
+                val initialCollege = userDoc?.college ?: beforeProfile.college
+                val initialDept = userDoc?.department ?: beforeProfile.department
+                val initialYearSem = userDoc?.yearSemester ?: beforeProfile.yearSemester
+                val initialBio = userDoc?.bio ?: beforeProfile.bio
+
+                val migratedPublicDoc = hashMapOf<String, Any>(
+                    "uid" to targetUid,
+                    "fullName" to initialName,
+                    "college" to initialCollege,
+                    "department" to initialDept,
+                    "yearSemester" to initialYearSem,
+                    "bio" to initialBio,
+                    "photoUri" to "",
+                    "isVerifiedCampusStudent" to false
+                )
+                backend.saveMigratedPublicProfile(targetUid, migratedPublicDoc)
+
+                beforeProfile.copy(
+                    fullName = initialName,
+                    college = initialCollege,
+                    department = initialDept,
+                    yearSemester = initialYearSem,
+                    bio = initialBio
+                )
+            }
+
+            val profileChanged = updatedProfile != beforeProfile || updatedProfile != preSyncProfile
+            if (updatedProfile != beforeProfile) {
+                currentUserProfile = updatedProfile
+            }
+            if (profileChanged) {
                 notifyListeners()
             }
-            .addOnFailureListener {
-                // Preserves local in-memory fallback on network failure
+        }
+
+        // 1. Load private account data from users/{uid} in parallel
+        backend.fetchUserDoc(
+            uid = targetUid,
+            onSuccess = { userDoc ->
+                if (!isCurrentRunActive()) {
+                    finishSyncBranch(0, succeeded = false)
+                    return@fetchUserDoc
+                }
+
+                val storedPrivateEmail = userDoc?.email.orEmpty()
+                val emailChanged = storedPrivateEmail.isNotBlank() && storedPrivateEmail != currentUserProfile.email
+                if (emailChanged) {
+                    currentUserProfile = currentUserProfile.copy(email = storedPrivateEmail)
+                }
+
+                val pendingMigration: Boolean
+                synchronized(syncLock) {
+                    userDocResult = userDoc
+                    userDocDone = true
+                    pendingMigration = publicDocDone && (publicDocResult?.exists == false)
+                }
+                if (pendingMigration) {
+                    applyPublicProfileIfReady()
+                } else if (emailChanged && publicDocDone) {
+                    notifyListeners()
+                }
+                finishSyncBranch(0, succeeded = true)
+            },
+            onFailure = {
+                val pendingMigration: Boolean
+                synchronized(syncLock) {
+                    userDocDone = true
+                    pendingMigration = publicDocDone && (publicDocResult?.exists == false)
+                }
+                if (pendingMigration) {
+                    applyPublicProfileIfReady()
+                }
+                finishSyncBranch(0, succeeded = false)
             }
+        )
+
+        // 2. Load public profile from public_profiles/{uid} in parallel (avoids 2-RTT waterfall)
+        backend.fetchPublicProfileDoc(
+            uid = targetUid,
+            onSuccess = { pubDoc ->
+                if (!isCurrentRunActive()) {
+                    finishSyncBranch(1, succeeded = false)
+                    return@fetchPublicProfileDoc
+                }
+
+                synchronized(syncLock) {
+                    publicDocResult = pubDoc
+                    publicDocDone = true
+                }
+                applyPublicProfileIfReady()
+                finishSyncBranch(1, succeeded = true)
+            },
+            onFailure = {
+                finishSyncBranch(1, succeeded = false)
+            }
+        )
+
+        // 3. Persistent listing retrieval: load current user's published listings in parallel
+        backend.fetchOwnedItems(
+            uid = targetUid,
+            onSuccess = { remoteItems ->
+                if (!isCurrentRunActive()) {
+                    finishSyncBranch(2, succeeded = false)
+                    return@fetchOwnedItems
+                }
+
+                val itemsChanged: Boolean
+                synchronized(itemsLock) {
+                    val existing = currentUserItems.toList()
+                    itemsChanged = existing != remoteItems
+                    if (itemsChanged) {
+                        currentUserItems.clear()
+                        currentUserItems.addAll(remoteItems)
+                    }
+                }
+                finishSyncBranch(2, succeeded = true)
+                if (itemsChanged) {
+                    notifyListeners()
+                }
+            },
+            onFailure = {
+                finishSyncBranch(2, succeeded = false)
+            }
+        )
     }
 
     /**
@@ -764,7 +1202,7 @@ object StudentProfileRepository {
             val borrows = getCompletedBorrowsCount(targetUid)
             return currentUserProfile.copy(
                 email = "", // Strip private email
-                isVerifiedCampusStudent = false,
+                isVerifiedCampusStudent = currentUserProfile.isVerifiedCampusStudent,
                 completedLends = lends,
                 completedBorrows = borrows
             )
@@ -831,8 +1269,13 @@ object StudentProfileRepository {
         }
 
         // Query Firestore public_profiles collection
+        val requestGeneration = syncGeneration
         FirebaseFirestore.getInstance().collection("public_profiles").document(studentId).get()
             .addOnSuccessListener { doc ->
+                if (requestGeneration != syncGeneration) {
+                    onResult(null)
+                    return@addOnSuccessListener
+                }
                 if (doc.exists()) {
                     val fullName = doc.getString("fullName") ?: "Campus Student"
                     val college = doc.getString("college") ?: "Gujarat University • Campus North"
@@ -840,6 +1283,7 @@ object StudentProfileRepository {
                     val yearSem = doc.getString("yearSemester") ?: "Semester"
                     val bio = doc.getString("bio") ?: ""
                     val photoUri = doc.getString("photoUri") ?: ""
+                    val isVerified = doc.getBoolean("isVerifiedCampusStudent") ?: false
 
                     // UID-based metrics lookup
                     val lends = getCompletedLendsCount(studentId)
@@ -854,7 +1298,7 @@ object StudentProfileRepository {
                         yearSemester = yearSem,
                         bio = bio,
                         photoUri = photoUri,
-                        isVerifiedCampusStudent = false,
+                        isVerifiedCampusStudent = isVerified,
                         completedLends = lends,
                         completedBorrows = borrows,
                         rating = "★ 5.0"
@@ -876,11 +1320,7 @@ object StudentProfileRepository {
      */
     fun getCompletedLendsCount(studentUid: String?): Int {
         if (studentUid.isNullOrBlank()) return 0
-        return ExchangeRepository.getAll().count { exchange ->
-            exchange.type == ExchangeType.LEND &&
-                exchange.status == ExchangeStatus.COMPLETED &&
-                exchange.ownerUid == studentUid
-        }
+        return ExchangeRepository.countCompletedLends(studentUid)
     }
 
     /**
@@ -889,17 +1329,13 @@ object StudentProfileRepository {
      */
     fun getCompletedBorrowsCount(studentUid: String?): Int {
         if (studentUid.isNullOrBlank()) return 0
-        return ExchangeRepository.getAll().count { exchange ->
-            exchange.type == ExchangeType.BORROW &&
-                exchange.status == ExchangeStatus.COMPLETED &&
-                exchange.borrowerUid == studentUid
-        }
+        return ExchangeRepository.countCompletedBorrows(studentUid)
     }
 
     /**
      * Get the logged-in student's items (single source of truth).
      */
-    fun getCurrentUserItems(): List<CampusItem> = currentUserItems.toList()
+    fun getCurrentUserItems(): List<CampusItem> = synchronized(itemsLock) { currentUserItems.toList() }
 
     /**
      * Fetch all currently available listings for a given student.
@@ -963,8 +1399,10 @@ object StudentProfileRepository {
      * Note: Listing an item does NOT increment completed lends!
      */
     fun addCurrentUserItem(item: CampusItem) {
-        currentUserItems.removeAll { it.id == item.id }
-        currentUserItems.add(0, item)
+        synchronized(itemsLock) {
+            currentUserItems.removeAll { it.id == item.id }
+            currentUserItems.add(0, item)
+        }
         notifyListeners()
     }
 
@@ -981,7 +1419,15 @@ object StudentProfileRepository {
         profileChangeListeners.remove(listener)
     }
 
+    /**
+     * Re-notifies listeners after an auxiliary avatar disk change (e.g., local file deletion after commit).
+     */
+    fun notifyProfileRefreshed() {
+        notifyListeners()
+    }
+
     private fun notifyListeners() {
-        profileChangeListeners.forEach { it.invoke(currentUserProfile) }
+        val snapshot = currentUserProfile.copy()
+        profileChangeListeners.forEach { it.invoke(snapshot) }
     }
 }

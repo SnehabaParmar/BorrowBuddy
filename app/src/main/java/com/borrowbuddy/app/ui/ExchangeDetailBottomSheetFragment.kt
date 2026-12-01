@@ -1,5 +1,6 @@
 package com.borrowbuddy.app.ui
 
+import android.graphics.drawable.Drawable
 import android.os.Bundle
 import android.view.LayoutInflater
 import android.view.View
@@ -14,14 +15,37 @@ import com.borrowbuddy.app.model.ExchangeItem
 import com.borrowbuddy.app.model.ExchangeRepository
 import com.borrowbuddy.app.model.ExchangeStatus
 import com.borrowbuddy.app.model.ExchangeType
+import com.borrowbuddy.app.util.ItemPhotoHelper
+import com.bumptech.glide.Glide
+import com.bumptech.glide.load.DataSource
+import com.bumptech.glide.load.engine.DiskCacheStrategy
+import com.bumptech.glide.load.engine.GlideException
+import com.bumptech.glide.request.RequestListener
+import com.bumptech.glide.request.target.Target
 import com.google.android.material.bottomsheet.BottomSheetDialogFragment
+import java.io.File
 
 class ExchangeDetailBottomSheetFragment(
-    private val exchangeId: String
+    private val exchangeId: String = ""
 ) : BottomSheetDialogFragment() {
+
+    companion object {
+        private const val ARG_EXCHANGE_ID = "arg_exchange_id"
+
+        fun newInstance(exchangeId: String): ExchangeDetailBottomSheetFragment {
+            return ExchangeDetailBottomSheetFragment(exchangeId).apply {
+                arguments = Bundle().apply {
+                    putString(ARG_EXCHANGE_ID, exchangeId)
+                }
+            }
+        }
+    }
 
     private var _binding: FragmentBottomSheetExchangeDetailBinding? = null
     private val binding get() = _binding!!
+
+    private val resolvedExchangeId: String
+        get() = (arguments?.getString(ARG_EXCHANGE_ID) ?: exchangeId).trim()
 
     override fun onCreateView(
         inflater: LayoutInflater,
@@ -34,11 +58,34 @@ class ExchangeDetailBottomSheetFragment(
 
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
         super.onViewCreated(view, savedInstanceState)
+
+        childFragmentManager.setFragmentResultListener(
+            HandoverVerificationBottomSheetFragment.REQUEST_KEY,
+            viewLifecycleOwner
+        ) { _, bundle ->
+            val parsed = HandoverVerificationBottomSheetFragment.parseFragmentResult(bundle)
+                ?: return@setFragmentResultListener
+            val (targetExchangeId, verificationResult) = parsed
+            _binding?.btnDetailPrimary?.isEnabled = false
+            ExchangeRepository.confirmHandoverWithVerification(targetExchangeId, verificationResult) { success, err ->
+                if (!isAdded || _binding == null) return@confirmHandoverWithVerification
+                if (success) {
+                    Toast.makeText(requireContext(), "Handover verified! Active lend started.", Toast.LENGTH_SHORT).show()
+                    if (isAdded) {
+                        dismissAllowingStateLoss()
+                    }
+                } else {
+                    _binding?.btnDetailPrimary?.isEnabled = true
+                    Toast.makeText(requireContext(), err ?: "Unable to verify handover", Toast.LENGTH_LONG).show()
+                }
+            }
+        }
+
         populateData()
     }
 
     private fun populateData() {
-        val item = ExchangeRepository.findById(exchangeId) ?: run {
+        val item = ExchangeRepository.findById(resolvedExchangeId) ?: run {
             dismiss()
             return
         }
@@ -48,11 +95,8 @@ class ExchangeDetailBottomSheetFragment(
             tvDetailItemTitle.text = item.title
             tvDetailPriceDuration.text = "${item.priceLabel} • ${item.duration}"
 
-            if (item.drawableRes != 0) {
-                ivDetailItemImage.setImageResource(item.drawableRes)
-            } else {
-                ivDetailItemImage.setImageResource(R.drawable.bg_image_fallback)
-            }
+            // Image: remote Cloudinary HTTPS via Glide, local item file, or drawable fallback
+            bindExchangeDetailImage(item)
 
             // Status Badge & Description
             tvDetailStepLabel.text = "Step ${item.currentStepIndex} of 7"
@@ -244,42 +288,29 @@ class ExchangeDetailBottomSheetFragment(
                         btnDetailPrimary.text = "Cancel Request"
                         btnDetailPrimary.setBackgroundColor(ContextCompat.getColor(requireContext(), R.color.status_declined_text))
                         btnDetailPrimary.setOnClickListener {
-                            ExchangeRepository.cancelRequest(item.id)
-                            Toast.makeText(requireContext(), "Borrow request cancelled", Toast.LENGTH_SHORT).show()
-                            dismiss()
+                            btnDetailPrimary.isEnabled = false
+                            ExchangeRepository.cancelRequest(item.id) { success, err ->
+                                if (!isAdded || _binding == null) return@cancelRequest
+                                if (success) {
+                                    Toast.makeText(requireContext(), "Borrow request cancelled", Toast.LENGTH_SHORT).show()
+                                    dismiss()
+                                } else {
+                                    btnDetailPrimary.isEnabled = true
+                                    Toast.makeText(requireContext(), err ?: "Unable to cancel request", Toast.LENGTH_SHORT).show()
+                                }
+                            }
                         }
                     }
                     ExchangeStatus.ACCEPTED,
                     ExchangeStatus.HANDOVER_PENDING -> {
-                        btnDetailSecondary.visibility = View.VISIBLE
-                        btnDetailSecondary.text = "Confirm Collection"
-                        btnDetailSecondary.setTextColor(ContextCompat.getColor(requireContext(), R.color.brand_navy))
-                        btnDetailSecondary.strokeColor = ContextCompat.getColorStateList(requireContext(), R.color.border_light)
-                        btnDetailSecondary.setOnClickListener {
-                            ExchangeRepository.confirmHandover(item.id)
-                            Toast.makeText(requireContext(), "Collection confirmed! Item is now with you.", Toast.LENGTH_SHORT).show()
-                            dismiss()
-                        }
+                        btnDetailSecondary.visibility = View.GONE
 
                         btnDetailPrimary.visibility = View.VISIBLE
                         btnDetailPrimary.text = "Show Handover QR Pass"
                         btnDetailPrimary.setBackgroundColor(ContextCompat.getColor(requireContext(), R.color.brand_blue))
                         btnDetailPrimary.setOnClickListener {
                             dismiss()
-                            val campusItem = CampusItem(
-                                id = item.id,
-                                title = item.title,
-                                pickupSpot = item.pickupSpot,
-                                ownerName = item.ownerName,
-                                department = item.ownerDept,
-                                isFree = item.isFree,
-                                priceLabel = item.priceLabel
-                            )
-                            val passSheet = ExchangePassBottomSheetFragment(
-                                item = campusItem,
-                                returnTime = if (item.expectedReturnDate.isNotEmpty()) item.expectedReturnDate else "Today, 5:00 PM",
-                                borrowerNote = item.borrowerNote
-                            )
+                            val passSheet = ExchangePassBottomSheetFragment.forExchange(item)
                             passSheet.show(parentFragmentManager, "ExchangePassSheet")
                         }
                     }
@@ -289,9 +320,17 @@ class ExchangeDetailBottomSheetFragment(
                         btnDetailPrimary.text = "Initiate Return"
                         btnDetailPrimary.setBackgroundColor(ContextCompat.getColor(requireContext(), R.color.brand_turquoise))
                         btnDetailPrimary.setOnClickListener {
-                            ExchangeRepository.initiateReturn(item.id)
-                            Toast.makeText(requireContext(), "Return initiated! Meet owner to return item.", Toast.LENGTH_SHORT).show()
-                            dismiss()
+                            btnDetailPrimary.isEnabled = false
+                            ExchangeRepository.initiateReturn(item.id) { success, err ->
+                                if (!isAdded || _binding == null) return@initiateReturn
+                                if (success) {
+                                    Toast.makeText(requireContext(), "Return initiated! Meet owner to return item.", Toast.LENGTH_SHORT).show()
+                                    dismiss()
+                                } else {
+                                    btnDetailPrimary.isEnabled = true
+                                    Toast.makeText(requireContext(), err ?: "Unable to initiate return", Toast.LENGTH_SHORT).show()
+                                }
+                            }
                         }
                     }
                     ExchangeStatus.RETURN_PENDING -> {
@@ -317,18 +356,38 @@ class ExchangeDetailBottomSheetFragment(
                         btnDetailSecondary.setTextColor(ContextCompat.getColor(requireContext(), R.color.status_declined_text))
                         btnDetailSecondary.strokeColor = ContextCompat.getColorStateList(requireContext(), R.color.status_declined_text)
                         btnDetailSecondary.setOnClickListener {
-                            ExchangeRepository.declineRequest(item.id)
-                            Toast.makeText(requireContext(), "Request declined", Toast.LENGTH_SHORT).show()
-                            dismiss()
+                            btnDetailSecondary.isEnabled = false
+                            btnDetailPrimary.isEnabled = false
+                            ExchangeRepository.declineRequest(item.id) { success, err ->
+                                if (!isAdded || _binding == null) return@declineRequest
+                                if (success) {
+                                    Toast.makeText(requireContext(), "Request declined", Toast.LENGTH_SHORT).show()
+                                    dismiss()
+                                } else {
+                                    btnDetailSecondary.isEnabled = true
+                                    btnDetailPrimary.isEnabled = true
+                                    Toast.makeText(requireContext(), err ?: "Unable to decline request", Toast.LENGTH_SHORT).show()
+                                }
+                            }
                         }
 
                         btnDetailPrimary.visibility = View.VISIBLE
                         btnDetailPrimary.text = "Accept Request"
                         btnDetailPrimary.setBackgroundColor(ContextCompat.getColor(requireContext(), R.color.brand_blue))
                         btnDetailPrimary.setOnClickListener {
-                            ExchangeRepository.acceptRequest(item.id)
-                            Toast.makeText(requireContext(), "Request accepted! Scheduled for handover.", Toast.LENGTH_SHORT).show()
-                            dismiss()
+                            btnDetailPrimary.isEnabled = false
+                            btnDetailSecondary.isEnabled = false
+                            ExchangeRepository.acceptRequest(item.id) { success, err ->
+                                if (!isAdded || _binding == null) return@acceptRequest
+                                if (success) {
+                                    Toast.makeText(requireContext(), "Request accepted! Scheduled for handover.", Toast.LENGTH_SHORT).show()
+                                    dismiss()
+                                } else {
+                                    btnDetailPrimary.isEnabled = true
+                                    btnDetailSecondary.isEnabled = true
+                                    Toast.makeText(requireContext(), err ?: "Unable to accept request", Toast.LENGTH_SHORT).show()
+                                }
+                            }
                         }
                     }
                     ExchangeStatus.ACCEPTED,
@@ -338,9 +397,15 @@ class ExchangeDetailBottomSheetFragment(
                         btnDetailPrimary.text = "Confirm Handover to Borrower"
                         btnDetailPrimary.setBackgroundColor(ContextCompat.getColor(requireContext(), R.color.brand_blue))
                         btnDetailPrimary.setOnClickListener {
-                            ExchangeRepository.confirmHandover(item.id)
-                            Toast.makeText(requireContext(), "Handover confirmed! Active lend started.", Toast.LENGTH_SHORT).show()
-                            dismiss()
+                            if (childFragmentManager.findFragmentByTag("HandoverVerificationSheet") != null) {
+                                return@setOnClickListener
+                            }
+                            val sheet = HandoverVerificationBottomSheetFragment.newInstance(
+                                expectedExchangeId = item.id,
+                                itemTitle = item.title,
+                                borrowerName = item.borrowerName
+                            )
+                            sheet.show(childFragmentManager, "HandoverVerificationSheet")
                         }
                     }
                     ExchangeStatus.BORROWED -> {
@@ -355,9 +420,17 @@ class ExchangeDetailBottomSheetFragment(
                         btnDetailPrimary.text = "Confirm Return & Complete"
                         btnDetailPrimary.setBackgroundColor(ContextCompat.getColor(requireContext(), R.color.brand_turquoise))
                         btnDetailPrimary.setOnClickListener {
-                            ExchangeRepository.confirmReturn(item.id)
-                            Toast.makeText(requireContext(), "Item return verified! Exchange completed.", Toast.LENGTH_SHORT).show()
-                            dismiss()
+                            btnDetailPrimary.isEnabled = false
+                            ExchangeRepository.confirmReturn(item.id) { success, err ->
+                                if (!isAdded || _binding == null) return@confirmReturn
+                                if (success) {
+                                    Toast.makeText(requireContext(), "Item return verified! Exchange completed.", Toast.LENGTH_SHORT).show()
+                                    dismiss()
+                                } else {
+                                    btnDetailPrimary.isEnabled = true
+                                    Toast.makeText(requireContext(), err ?: "Unable to confirm return", Toast.LENGTH_SHORT).show()
+                                }
+                            }
                         }
                     }
                     else -> {
@@ -372,8 +445,76 @@ class ExchangeDetailBottomSheetFragment(
         }
     }
 
+    private fun bindExchangeDetailImage(item: ExchangeItem) {
+        val ctx = context ?: return
+        val b = _binding ?: return
+        val imageView = b.ivDetailItemImage
+        ItemPhotoHelper.clearGlide(ctx, imageView)
+
+        val remoteUrl = item.imageUri.trim()
+        val density = try { ctx.resources.displayMetrics.density } catch (_: Exception) { 1f }
+        val thumbPx = (54 * density).toInt().coerceAtLeast(64)
+
+        if (remoteUrl.startsWith("https://", ignoreCase = true)) {
+            try {
+                Glide.with(ctx)
+                    .load(remoteUrl)
+                    .override(thumbPx, thumbPx)
+                    .diskCacheStrategy(DiskCacheStrategy.ALL)
+                    .placeholder(R.drawable.bg_image_fallback)
+                    .listener(object : RequestListener<Drawable> {
+                        override fun onLoadFailed(
+                            e: GlideException?,
+                            model: Any?,
+                            target: Target<Drawable>,
+                            isFirstResource: Boolean
+                        ): Boolean {
+                            applyDetailLocalOrFallback(ctx, imageView, item, thumbPx)
+                            return true
+                        }
+
+                        override fun onResourceReady(
+                            resource: Drawable,
+                            model: Any,
+                            target: Target<Drawable>?,
+                            dataSource: DataSource,
+                            isFirstResource: Boolean
+                        ): Boolean {
+                            return false
+                        }
+                    })
+                    .into(imageView)
+                return
+            } catch (_: Exception) {
+                // Fall through to local/drawable fallback
+            }
+        }
+
+        applyDetailLocalOrFallback(ctx, imageView, item, thumbPx)
+    }
+
+    private fun applyDetailLocalOrFallback(
+        ctx: android.content.Context,
+        imageView: android.widget.ImageView,
+        item: ExchangeItem,
+        thumbPx: Int
+    ) {
+        val localPath = ItemPhotoHelper.getLocalItemPhotoPath(ctx, item.itemId)
+        if (!localPath.isNullOrBlank()) {
+            val bitmap = ItemPhotoHelper.decodeSampledBitmap(File(localPath), thumbPx, thumbPx)
+            if (bitmap != null) {
+                imageView.setImageBitmap(bitmap)
+                return
+            }
+        }
+        imageView.setImageResource(if (item.drawableRes != 0) item.drawableRes else R.drawable.bg_image_fallback)
+    }
+
     override fun onDestroyView() {
         super.onDestroyView()
+        _binding?.let { b ->
+            context?.let { ctx -> ItemPhotoHelper.clearGlide(ctx, b.ivDetailItemImage) }
+        }
         _binding = null
     }
 }

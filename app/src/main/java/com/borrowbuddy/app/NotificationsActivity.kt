@@ -46,6 +46,7 @@ class NotificationsActivity : AppCompatActivity() {
 
     override fun onStart() {
         super.onStart()
+        NotificationRepository.startListening()
         NotificationRepository.registerListener(dataChangeListener)
         ExchangeRepository.registerListener(dataChangeListener)
     }

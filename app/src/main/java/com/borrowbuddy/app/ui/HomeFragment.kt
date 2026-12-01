@@ -24,12 +24,14 @@ import com.borrowbuddy.app.R
 import com.borrowbuddy.app.adapter.CampusItemAdapter
 import com.borrowbuddy.app.databinding.FragmentHomeBinding
 import com.borrowbuddy.app.model.CampusItem
+import com.borrowbuddy.app.model.CampusRequestRepository
 import com.borrowbuddy.app.model.GlanceRequest
+import com.borrowbuddy.app.model.ItemRepository
+import com.borrowbuddy.app.model.NotificationRepository
 import com.borrowbuddy.app.util.CampusLocationHelper
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.ListenerRegistration
-import com.google.firebase.firestore.Query
 
 class HomeFragment : Fragment() {
 
@@ -43,74 +45,31 @@ class HomeFragment : Fragment() {
     private val allItems = mutableListOf<CampusItem>()
     private val displayedItems = mutableListOf<CampusItem>()
 
-    private var firestoreListener: ListenerRegistration? = null
+    private var feedRegistration: ListenerRegistration? = null
+    private var requestRegistration: ListenerRegistration? = null
+    private val notificationListener: () -> Unit = {
+        activity?.runOnUiThread {
+            updateNotificationBadge()
+        }
+    }
+    private var isFeedLoading: Boolean = true
+    private var feedError: Exception? = null
+    private var lastToastErrorMessage: String? = null
 
     // User GPS location for walk distance calculation (80m/min)
     private var userLatitude: Double? = 23.0368
     private var userLongitude: Double? = 72.5452
 
-    // Glance banner auto-rotation (5-second interval)
-    private val glanceRequests = mutableListOf(
-        GlanceRequest(
-            id = "req_1",
-            name = "Harsh Mistry",
-            location = "College Library",
-            item = "Scientific Calculator",
-            avatarLetter = "H",
-            neededBy = "Today, 2:00 PM",
-            description = "Need a scientific calculator for practical examination in Lab 2.",
-            category = "TECH",
-            quantity = 1,
-            state = "ACTIVE",
-            requesterUid = "user_current"
-        ),
-        GlanceRequest(
-            id = "req_2",
-            name = "Priya Patel",
-            location = "Science Department",
-            item = "Lab Aprons",
-            avatarLetter = "P",
-            neededBy = "Tomorrow",
-            description = "Clean white lab coat needed for chemistry practical session.",
-            category = "LAB",
-            quantity = 1,
-            state = "ACTIVE",
-            requesterUid = "u1"
-        ),
-        GlanceRequest(
-            id = "req_3",
-            name = "Dev Patel",
-            location = "B-Block Canteen",
-            item = "Engineering Drafter",
-            avatarLetter = "D",
-            neededBy = "ASAP",
-            description = "Mini drafter with clamp needed for design graphics sheet.",
-            category = "LAB",
-            quantity = 1,
-            state = "ACTIVE",
-            requesterUid = "u7"
-        ),
-        GlanceRequest(
-            id = "req_4",
-            name = "Aarav",
-            location = "CS Lab 3",
-            item = "Type-C HDMI Dongle",
-            avatarLetter = "A",
-            neededBy = "Today, 3:30 PM",
-            description = "Multiport adapter needed for demo presentation to faculty.",
-            category = "TECH",
-            quantity = 1,
-            state = "ACTIVE",
-            requesterUid = "u_aarav"
-        )
-    )
+    // Live Glance banner requests from Firestore campus_requests (5-second rotation)
+    private val glanceRequests = mutableListOf<GlanceRequest>()
+    private val fulfilledRequestIds = mutableSetOf<String>()
     private var currentGlanceIndex = 0
     private val glanceHandler = Handler(Looper.getMainLooper())
     private val glanceRunnable = object : Runnable {
         override fun run() {
             if (_binding != null) {
-                val activeRequests = glanceRequests.filter { it.state == "ACTIVE" }
-                if (activeRequests.isNotEmpty()) {
+                val activeRequests = glanceRequests.filter { it.state.equals("ACTIVE", ignoreCase = true) }
+                if (activeRequests.size > 1) {
                     currentGlanceIndex = (currentGlanceIndex + 1) % activeRequests.size
                     updateGlanceCard(activeRequests[currentGlanceIndex], currentGlanceIndex)
                     glanceHandler.postDelayed(this, 5000)
@@ -152,8 +111,8 @@ class HomeFragment : Fragment() {
         setupCategoryTiles()
         setupNotifications()
         setupLocation()
-        loadInitialItems()
-        listenForFirestoreItems()
+        observeFirestoreItems()
+        observeCampusRequests()
     }
 
     private fun setupGreeting() {
@@ -182,27 +141,36 @@ class HomeFragment : Fragment() {
 
     @SuppressLint("ClickableViewAccessibility")
     private fun setupGlanceCard() {
-        val activeRequests = glanceRequests.filter { it.state == "ACTIVE" }
+        val activeRequests = glanceRequests.filter { it.state.equals("ACTIVE", ignoreCase = true) }
         if (activeRequests.isNotEmpty()) {
             updateGlanceCard(activeRequests[0], 0)
-            glanceHandler.postDelayed(glanceRunnable, 5000)
+            if (activeRequests.size > 1) {
+                glanceHandler.removeCallbacks(glanceRunnable)
+                glanceHandler.postDelayed(glanceRunnable, 5000)
+            }
         } else {
             binding.cardGlance.visibility = View.GONE
         }
 
         binding.btnGlanceHelp.setOnClickListener {
-            val currentActive = glanceRequests.filter { it.state == "ACTIVE" }
+            val currentActive = glanceRequests.filter { it.state.equals("ACTIVE", ignoreCase = true) }
             if (currentActive.isNotEmpty()) {
                 val req = currentActive[currentGlanceIndex % currentActive.size]
                 val helpSheet = HelpRequestBottomSheetFragment(req) { fulfilledReq ->
+                    fulfilledRequestIds.add(fulfilledReq.id)
+                    CampusRequestRepository.markRequestFulfilled(fulfilledReq)
                     val idx = glanceRequests.indexOfFirst { it.id == fulfilledReq.id }
                     if (idx != -1) {
                         glanceRequests[idx] = fulfilledReq
                     }
-                    val remaining = glanceRequests.filter { it.state == "ACTIVE" }
+                    val remaining = glanceRequests.filter { it.state.equals("ACTIVE", ignoreCase = true) }
+                    glanceHandler.removeCallbacks(glanceRunnable)
                     if (remaining.isNotEmpty()) {
                         currentGlanceIndex %= remaining.size
                         updateGlanceCard(remaining[currentGlanceIndex], currentGlanceIndex)
+                        if (remaining.size > 1) {
+                            glanceHandler.postDelayed(glanceRunnable, 5000)
+                        }
                     } else {
                         binding.cardGlance.visibility = View.GONE
                     }
@@ -218,7 +186,11 @@ class HomeFragment : Fragment() {
                     glanceHandler.removeCallbacks(glanceRunnable)
                 }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                    glanceHandler.postDelayed(glanceRunnable, 5000)
+                    val activeCount = glanceRequests.count { it.state.equals("ACTIVE", ignoreCase = true) }
+                    if (activeCount > 1) {
+                        glanceHandler.removeCallbacks(glanceRunnable)
+                        glanceHandler.postDelayed(glanceRunnable, 5000)
+                    }
                 }
             }
             false
@@ -284,13 +256,63 @@ class HomeFragment : Fragment() {
         }
     }
 
-    fun addCampusRequest(request: GlanceRequest) {
-        glanceRequests.add(0, request)
-        currentGlanceIndex = 0
-        if (_binding != null) {
-            updateGlanceCard(request, 0)
-            glanceHandler.removeCallbacks(glanceRunnable)
+    private fun observeCampusRequests() {
+        requestRegistration?.remove()
+        requestRegistration = CampusRequestRepository.listenActiveRequests(
+            onUpdate = { remoteRequests ->
+                if (_binding == null || !isAdded) return@listenActiveRequests
+                applyRemoteCampusRequests(remoteRequests)
+            }
+        )
+    }
+
+    private fun applyRemoteCampusRequests(remoteRequests: List<GlanceRequest>) {
+        val visibleRequests = remoteRequests.filter { it.id !in fulfilledRequestIds }
+        if (visibleRequests == glanceRequests) return
+
+        val previousIds = glanceRequests.mapTo(mutableSetOf()) { it.id }
+        val currentRequestId = glanceRequests.getOrNull(currentGlanceIndex)?.id
+
+        glanceRequests.clear()
+        glanceRequests.addAll(visibleRequests)
+
+        glanceHandler.removeCallbacks(glanceRunnable)
+        if (visibleRequests.isEmpty()) {
+            currentGlanceIndex = 0
+            binding.cardGlance.visibility = View.GONE
+            return
+        }
+
+        val hasNewRequest = visibleRequests.any { it.id !in previousIds }
+        currentGlanceIndex = if (hasNewRequest || currentRequestId == null) {
+            0
+        } else {
+            visibleRequests.indexOfFirst { it.id == currentRequestId }.takeIf { it >= 0 } ?: 0
+        }
+
+        updateGlanceCard(visibleRequests[currentGlanceIndex], currentGlanceIndex)
+        if (visibleRequests.size > 1) {
             glanceHandler.postDelayed(glanceRunnable, 5000)
+        }
+    }
+
+    fun addCampusRequest(request: GlanceRequest) {
+        if (request.id.isBlank() || request.item.isBlank() || !request.state.equals("ACTIVE", ignoreCase = true)) {
+            return
+        }
+        fulfilledRequestIds.remove(request.id)
+        val merged = CampusRequestRepository.upsertActiveRequest(glanceRequests, request)
+        glanceRequests.clear()
+        glanceRequests.addAll(merged)
+
+        val targetIndex = glanceRequests.indexOfFirst { it.id == request.id }.takeIf { it >= 0 } ?: 0
+        currentGlanceIndex = targetIndex
+        if (_binding != null && glanceRequests.isNotEmpty()) {
+            updateGlanceCard(glanceRequests[currentGlanceIndex], currentGlanceIndex)
+            glanceHandler.removeCallbacks(glanceRunnable)
+            if (glanceRequests.size > 1) {
+                glanceHandler.postDelayed(glanceRunnable, 5000)
+            }
         }
     }
 
@@ -353,7 +375,14 @@ class HomeFragment : Fragment() {
         setupChips()
 
         binding.btnResetSearch.setOnClickListener {
-            resetAllFilters()
+            if (feedError != null && allItems.isEmpty()) {
+                isFeedLoading = true
+                feedError = null
+                applyFilters()
+                ItemRepository.refreshSharedFeed()
+            } else {
+                resetAllFilters()
+            }
         }
     }
 
@@ -454,11 +483,21 @@ class HomeFragment : Fragment() {
     }
 
     private fun setupNotifications() {
+        NotificationRepository.startListening()
+        NotificationRepository.registerListener(notificationListener)
+        updateNotificationBadge()
+
         binding.btnNotificationBell.setOnClickListener {
-            binding.viewNotifDot.visibility = View.GONE
             val intent = android.content.Intent(requireContext(), com.borrowbuddy.app.NotificationsActivity::class.java)
             startActivity(intent)
         }
+    }
+
+    private fun updateNotificationBadge() {
+        val ctx = context ?: return
+        if (_binding == null || !isAdded) return
+        val unreadCount = NotificationRepository.getUnreadCount(ctx)
+        binding.viewNotifDot.visibility = if (unreadCount > 0) View.VISIBLE else View.GONE
     }
 
     private fun setupLocation() {
@@ -480,9 +519,12 @@ class HomeFragment : Fragment() {
             val location = locationManager?.getLastKnownLocation(LocationManager.GPS_PROVIDER)
                 ?: locationManager?.getLastKnownLocation(LocationManager.NETWORK_PROVIDER)
             if (location != null) {
+                val latChanged = userLatitude != location.latitude || userLongitude != location.longitude
                 userLatitude = location.latitude
                 userLongitude = location.longitude
-                recalculateProximity()
+                if (latChanged && allItems.isNotEmpty()) {
+                    recalculateProximity()
+                }
             }
         } catch (_: Exception) {}
     }
@@ -498,257 +540,44 @@ class HomeFragment : Fragment() {
         applyFilters()
     }
 
-    private fun loadInitialItems() {
-        val sampleItems = listOf(
-            CampusItem(
-                id = "c1",
-                title = "Scientific Calculator",
-                description = "Casio fx-991EX ClassWiz in perfect condition. Ideal for engineering maths, stats, and exam calculations.",
-                category = "TECH",
-                priceLabel = "FREE",
-                isFree = true,
-                pickupSpot = CampusLocationHelper.formatZoneWithWalkTime(userLatitude, userLongitude, "Main Library"),
-                ownerName = "Priya Patel",
-                ownerUid = "u1",
-                rating = "★ 5.0",
-                drawableRes = R.drawable.item_calculator,
-                department = "IMSc.IT",
-                condition = "Like New",
-                maxDuration = "Up to 3 days",
-                securityDeposit = "None",
-                completedLends = 18,
-                ownerCourse = "IMSc.IT Sem 4"
-            ),
-            CampusItem(
-                id = "c2",
-                title = "Type-C Multiport Dongle",
-                description = "HDMI, 2x USB 3.0, and SD Card adapter. Essential for laptop presentations and lab assignments.",
-                category = "TECH",
-                priceLabel = "₹20/day",
-                isFree = false,
-                pickupSpot = CampusLocationHelper.formatZoneWithWalkTime(userLatitude, userLongitude, "IMBA Block"),
-                ownerName = "Rahul Sharma",
-                ownerUid = "u2",
-                rating = "★ 4.9",
-                drawableRes = R.drawable.item_dongle,
-                department = "IMBA",
-                condition = "Pristine",
-                maxDuration = "Up to 2 days",
-                securityDeposit = "₹100 (Refundable)",
-                completedLends = 24,
-                ownerCourse = "IMBA Sem 3"
-            ),
-            CampusItem(
-                id = "c3",
-                title = "DSA in Java Notes",
-                description = "Comprehensive handwritten Data Structures & Algorithms notes covering trees, graphs, and dynamic programming.",
-                category = "BOOKS",
-                priceLabel = "FREE",
-                isFree = true,
-                pickupSpot = CampusLocationHelper.formatZoneWithWalkTime(userLatitude, userLongitude, "Main Library"),
-                ownerName = "Aman Verma",
-                ownerUid = "u3",
-                rating = "★ 5.0",
-                drawableRes = R.drawable.item_notes,
-                department = "IMSc.IT",
-                condition = "Handwritten • Complete",
-                maxDuration = "Up to 7 days",
-                securityDeposit = "None",
-                completedLends = 32,
-                ownerCourse = "IMSc.IT Sem 6"
-            ),
-            CampusItem(
-                id = "c4",
-                title = "Arduino Uno Kit",
-                description = "Complete robotics starter set with breadboard, sensors, jumper cables, and LEDs.",
-                category = "LAB",
-                priceLabel = "₹30/day",
-                isFree = false,
-                pickupSpot = CampusLocationHelper.formatZoneWithWalkTime(userLatitude, userLongitude, "IMSc.IT Lab"),
-                ownerName = "Sneha Joshi",
-                ownerUid = "u4",
-                rating = "★ 4.8",
-                drawableRes = R.drawable.item_arduino,
-                department = "IMSc.IT",
-                condition = "Fully Working",
-                maxDuration = "Up to 5 days",
-                securityDeposit = "College ID",
-                completedLends = 12,
-                ownerCourse = "IMSc.IT Sem 4"
-            ),
-            CampusItem(
-                id = "c5",
-                title = "White Lab Coat (M)",
-                description = "Clean, freshly washed cotton lab coat compliant with campus laboratory guidelines.",
-                category = "LAB",
-                priceLabel = "FREE",
-                isFree = true,
-                pickupSpot = CampusLocationHelper.formatZoneWithWalkTime(userLatitude, userLongitude, "Science Block"),
-                ownerName = "Karan Shah",
-                ownerUid = "u5",
-                rating = "★ 4.7",
-                drawableRes = R.drawable.item_lab_coat,
-                department = "IMBA",
-                condition = "Freshly Washed",
-                maxDuration = "Up to 1 day",
-                securityDeposit = "None",
-                completedLends = 15,
-                ownerCourse = "IMBA Sem 2"
-            ),
-            CampusItem(
-                id = "c6",
-                title = "DSLR Tripod Stand",
-                description = "Adjustable 50-inch camera tripod with 360-degree ball head and mobile phone clamp.",
-                category = "EVENT",
-                priceLabel = "₹50/day",
-                isFree = false,
-                pickupSpot = CampusLocationHelper.formatZoneWithWalkTime(userLatitude, userLongitude, "Campus Canteen"),
-                ownerName = "Ananya Mehta",
-                ownerUid = "u6",
-                rating = "★ 4.9",
-                drawableRes = R.drawable.item_tripod,
-                department = "IMBA",
-                condition = "Excellent",
-                maxDuration = "Up to 2 days",
-                securityDeposit = "₹200 (Refundable)",
-                completedLends = 9,
-                ownerCourse = "IMBA Sem 4"
-            ),
-            CampusItem(
-                id = "c7",
-                title = "Braided Charging Cables",
-                description = "1.5m braided quick-charge cables (Type-C & Lightning) for emergency phone charging between classes.",
-                category = "TECH",
-                priceLabel = "FREE",
-                isFree = true,
-                pickupSpot = CampusLocationHelper.formatZoneWithWalkTime(userLatitude, userLongitude, "Campus Canteen"),
-                ownerName = "Dev Patel",
-                ownerUid = "u7",
-                rating = "★ 5.0",
-                drawableRes = R.drawable.item_cables,
-                department = "IMSc.IT",
-                condition = "Good",
-                maxDuration = "Up to 4 hours",
-                securityDeposit = "None",
-                completedLends = 28,
-                ownerCourse = "IMSc.IT Sem 4"
-            ),
-            CampusItem(
-                id = "c8",
-                title = "DBMS 7th Edition",
-                description = "Database System Concepts reference textbook by Silberschatz and Korth.",
-                category = "BOOKS",
-                priceLabel = "FREE",
-                isFree = true,
-                pickupSpot = CampusLocationHelper.formatZoneWithWalkTime(userLatitude, userLongitude, "Main Library"),
-                ownerName = "Meera Desai",
-                ownerUid = "u8",
-                rating = "★ 4.9",
-                drawableRes = R.drawable.item_dbms_book,
-                department = "IMSc.IT",
-                condition = "Crisp Pages",
-                maxDuration = "Up to 5 days",
-                securityDeposit = "None",
-                completedLends = 19,
-                ownerCourse = "IMSc.IT Sem 4"
-            ),
-            CampusItem(
-                id = "c9",
-                title = "Yonex Badminton Set",
-                description = "Pair of lightweight carbon badminton rackets and Mavis 350 shuttles for university sports ground.",
-                category = "SPORTS",
-                priceLabel = "₹15/day",
-                isFree = false,
-                pickupSpot = CampusLocationHelper.formatZoneWithWalkTime(userLatitude, userLongitude, "Sports Ground"),
-                ownerName = "Rohan V.",
-                ownerUid = "u9",
-                rating = "★ 4.9",
-                drawableRes = R.drawable.item_badminton,
-                department = "IMBA",
-                condition = "Great Tension",
-                maxDuration = "Up to 1 day",
-                securityDeposit = "None",
-                completedLends = 11,
-                ownerCourse = "IMBA Sem 1"
-            ),
-            CampusItem(
-                id = "c10",
-                title = "Wireless Presentation Clicker",
-                description = "2.4GHz USB wireless slide presenter with red laser pointer for auditorium seminars.",
-                category = "EVENT",
-                priceLabel = "FREE",
-                isFree = true,
-                pickupSpot = CampusLocationHelper.formatZoneWithWalkTime(userLatitude, userLongitude, "Clock Tower"),
-                ownerName = "Kavita R.",
-                ownerUid = "u10",
-                rating = "★ 5.0",
-                drawableRes = R.drawable.item_clicker,
-                department = "IMSc.IT",
-                condition = "New Batteries",
-                maxDuration = "Up to 1 day",
-                securityDeposit = "None",
-                completedLends = 14,
-                ownerCourse = "IMSc.IT Sem 4"
-            )
-        )
+    private fun observeFirestoreItems() {
+        feedRegistration?.remove()
+        feedRegistration = ItemRepository.observeAllItems { state ->
+            if (_binding == null || !isAdded) return@observeAllItems
 
-        val userItems = com.borrowbuddy.app.model.StudentProfileRepository.getCurrentUserItems().map { item ->
-            val zoneName = item.pickupSpot.split("•").first().trim()
-            val formatted = CampusLocationHelper.formatZoneWithWalkTime(userLatitude, userLongitude, zoneName)
-            item.copy(pickupSpot = formatted)
-        }
+            isFeedLoading = state.isLoading
+            feedError = state.error
 
-        allItems.clear()
-        allItems.addAll(userItems)
-        val remainingSamples = sampleItems.filter { sample ->
-            userItems.none { it.id == sample.id || (it.title == sample.title && it.ownerName == sample.ownerName) }
-        }
-        allItems.addAll(remainingSamples)
-        applyFilters()
-    }
-
-    private fun listenForFirestoreItems() {
-        firestoreListener = firestore.collection("items")
-            .orderBy("createdAt", Query.Direction.DESCENDING)
-            .addSnapshotListener { snapshot, _ ->
-                if (_binding == null || snapshot == null) return@addSnapshotListener
-
-                val remoteItems = mutableListOf<CampusItem>()
-                for (doc in snapshot.documents) {
-                    val spot = doc.getString("pickupSpot") ?: "Main Library"
-                    val item = CampusItem(
-                        id = doc.id,
-                        title = doc.getString("title").orEmpty(),
-                        description = doc.getString("description").orEmpty(),
-                        category = doc.getString("category") ?: "TECH",
-                        priceLabel = doc.getString("priceLabel") ?: "FREE",
-                        isFree = doc.getBoolean("isFree") ?: true,
-                        pickupSpot = CampusLocationHelper.formatZoneWithWalkTime(userLatitude, userLongitude, spot),
-                        ownerName = doc.getString("ownerName") ?: "Student",
-                        ownerUid = doc.getString("ownerUid").orEmpty(),
-                        rating = doc.getString("rating") ?: "★ 5.0",
-                        imageUri = doc.getString("imageUri").orEmpty(),
-                        department = doc.getString("department") ?: "IMSc.IT",
-                        createdAt = doc.getLong("createdAt") ?: 0L
-                    )
-                    if (item.title.isNotEmpty()) {
-                        remoteItems.add(item)
-                    }
+            val formattedItems = state.items
+                .filter { it.isAvailable }
+                .map { item ->
+                    val zoneName = item.pickupSpot.split("•").first().trim()
+                    val formattedSpot = CampusLocationHelper.formatZoneWithWalkTime(userLatitude, userLongitude, zoneName)
+                    if (formattedSpot == item.pickupSpot) item else item.copy(pickupSpot = formattedSpot)
                 }
 
-                if (remoteItems.isNotEmpty()) {
-                    val sampleRemaining = allItems.filter { local ->
-                        remoteItems.none { it.id == local.id || (it.title == local.title && it.ownerName == local.ownerName) }
-                    }
-                    allItems.clear()
-                    allItems.addAll(remoteItems)
-                    allItems.addAll(sampleRemaining)
-                    applyFilters()
-                }
+            val itemsChanged = formattedItems != allItems
+            if (itemsChanged) {
+                allItems.clear()
+                allItems.addAll(formattedItems)
             }
+
+            if (state.error != null && allItems.isNotEmpty()) {
+                val msg = state.error.localizedMessage ?: "Failed to refresh listings"
+                if (msg != lastToastErrorMessage) {
+                    lastToastErrorMessage = msg
+                    Toast.makeText(requireContext(), "Unable to refresh listings: $msg", Toast.LENGTH_SHORT).show()
+                }
+            } else if (state.error == null) {
+                lastToastErrorMessage = null
+            }
+
+            applyFilters(forceAdapterRefresh = itemsChanged)
+        }
     }
 
-    private fun applyFilters() {
+    private fun applyFilters(forceAdapterRefresh: Boolean = true) {
+        if (_binding == null) return
         val query = binding.etSearch.text?.toString()?.trim().orEmpty().lowercase()
 
         val filtered = allItems.filter { item ->
@@ -790,25 +619,62 @@ class HomeFragment : Fragment() {
             matchesQuery && matchesCategory && matchesPrice && matchesDept && matchesZone && isNearbyItem
         }
 
-        // Proximity sort: closest items appear first
+        // Proximity sort: closest items appear first (preserving createdAt order on equal distance)
         val sorted = CampusLocationHelper.sortItemsByProximity(filtered, userLatitude, userLongitude)
 
-        displayedItems.clear()
-        displayedItems.addAll(sorted)
-        itemAdapter.notifyDataSetChanged()
+        if (forceAdapterRefresh || sorted != displayedItems) {
+            displayedItems.clear()
+            displayedItems.addAll(sorted)
+            itemAdapter.notifyDataSetChanged()
+        }
 
-        if (displayedItems.isEmpty()) {
-            binding.layoutEmptyState.visibility = View.VISIBLE
-            binding.rvCampusItems.visibility = View.GONE
-        } else {
-            binding.layoutEmptyState.visibility = View.GONE
-            binding.rvCampusItems.visibility = View.VISIBLE
+        when {
+            isFeedLoading && allItems.isEmpty() -> {
+                binding.layoutLoadingState.visibility = View.VISIBLE
+                binding.layoutEmptyState.visibility = View.GONE
+                binding.rvCampusItems.visibility = View.GONE
+            }
+            feedError != null && allItems.isEmpty() -> {
+                binding.layoutLoadingState.visibility = View.GONE
+                binding.rvCampusItems.visibility = View.GONE
+                binding.layoutEmptyState.visibility = View.VISIBLE
+                binding.tvEmptyTitle.text = "Unable to load campus listings"
+                binding.tvEmptySubtitle.visibility = View.VISIBLE
+                binding.tvEmptySubtitle.text = "Please check your internet connection and try again."
+                binding.btnResetSearch.visibility = View.VISIBLE
+                binding.btnResetSearch.text = "Retry"
+            }
+            allItems.isEmpty() -> {
+                binding.layoutLoadingState.visibility = View.GONE
+                binding.rvCampusItems.visibility = View.GONE
+                binding.layoutEmptyState.visibility = View.VISIBLE
+                binding.tvEmptyTitle.text = "No listings available yet"
+                binding.tvEmptySubtitle.visibility = View.VISIBLE
+                binding.tvEmptySubtitle.text = "Be the first student to share an item on campus."
+                binding.btnResetSearch.visibility = View.GONE
+            }
+            displayedItems.isEmpty() -> {
+                binding.layoutLoadingState.visibility = View.GONE
+                binding.rvCampusItems.visibility = View.GONE
+                binding.layoutEmptyState.visibility = View.VISIBLE
+                binding.tvEmptyTitle.text = "No matching items found"
+                binding.tvEmptySubtitle.visibility = View.GONE
+                binding.btnResetSearch.visibility = View.VISIBLE
+                binding.btnResetSearch.text = "Show all items"
+            }
+            else -> {
+                binding.layoutLoadingState.visibility = View.GONE
+                binding.layoutEmptyState.visibility = View.GONE
+                binding.rvCampusItems.visibility = View.VISIBLE
+            }
         }
     }
 
     fun addNewItem(item: CampusItem) {
+        if (item.id.isBlank() || !item.isAvailable) return
         val formattedSpot = CampusLocationHelper.formatZoneWithWalkTime(userLatitude, userLongitude, item.pickupSpot)
         val prepared = item.copy(pickupSpot = formattedSpot)
+        if (allItems.any { it.id == prepared.id }) return
         allItems.add(0, prepared)
         if (_binding != null) {
             applyFilters()
@@ -824,8 +690,10 @@ class HomeFragment : Fragment() {
     override fun onResume() {
         super.onResume()
         if (_binding != null) {
-            val activeRequests = glanceRequests.filter { it.state == "ACTIVE" }
-            if (activeRequests.isNotEmpty()) {
+            NotificationRepository.startListening()
+            updateNotificationBadge()
+            val activeRequests = glanceRequests.filter { it.state.equals("ACTIVE", ignoreCase = true) }
+            if (activeRequests.size > 1) {
                 glanceHandler.removeCallbacks(glanceRunnable)
                 glanceHandler.postDelayed(glanceRunnable, 5000)
             }
@@ -835,7 +703,11 @@ class HomeFragment : Fragment() {
     override fun onDestroyView() {
         super.onDestroyView()
         glanceHandler.removeCallbacks(glanceRunnable)
-        firestoreListener?.remove()
+        NotificationRepository.unregisterListener(notificationListener)
+        feedRegistration?.remove()
+        feedRegistration = null
+        requestRegistration?.remove()
+        requestRegistration = null
         _binding = null
     }
 }
