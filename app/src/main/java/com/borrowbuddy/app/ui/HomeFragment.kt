@@ -26,6 +26,7 @@ import com.borrowbuddy.app.adapter.CampusItemAdapter
 import com.borrowbuddy.app.databinding.FragmentHomeBinding
 import com.borrowbuddy.app.model.CampusItem
 import com.borrowbuddy.app.model.CampusRequestRepository
+import com.borrowbuddy.app.model.ExchangeRepository
 import com.borrowbuddy.app.model.GlanceRequest
 import com.borrowbuddy.app.model.ItemRepository
 import com.borrowbuddy.app.model.NotificationRepository
@@ -48,11 +49,20 @@ class HomeFragment : Fragment() {
     private val firestore by lazy { FirebaseFirestore.getInstance() }
 
     private lateinit var itemAdapter: CampusItemAdapter
+    private val cachedFeedItems = mutableListOf<CampusItem>()
     private val allItems = mutableListOf<CampusItem>()
     private val displayedItems = mutableListOf<CampusItem>()
 
     private var feedRegistration: ListenerRegistration? = null
     private var requestRegistration: ListenerRegistration? = null
+    private val exchangeListener: () -> Unit = {
+        activity?.runOnUiThread {
+            if (_binding != null && isAdded) {
+                refreshAvailableItemsFromCache()
+                applyFilters(forceAdapterRefresh = false)
+            }
+        }
+    }
     private val notificationListener: () -> Unit = {
         activity?.runOnUiThread {
             updateNotificationBadge()
@@ -70,7 +80,6 @@ class HomeFragment : Fragment() {
     private var locationFetchJob: Job? = null
     private var isPermissionPermanentlyDenied: Boolean = false
 
-
     // Live Glance banner requests from Firestore campus_requests (5-second rotation)
     private val glanceRequests = mutableListOf<GlanceRequest>()
     private val fulfilledRequestIds = mutableSetOf<String>()
@@ -79,12 +88,20 @@ class HomeFragment : Fragment() {
     private val glanceRunnable = object : Runnable {
         override fun run() {
             if (_binding != null) {
-                val activeRequests = glanceRequests.filter { it.state.equals("ACTIVE", ignoreCase = true) }
-                if (activeRequests.size > 1) {
-                    currentGlanceIndex = (currentGlanceIndex + 1) % activeRequests.size
-                    updateGlanceCard(activeRequests[currentGlanceIndex], currentGlanceIndex)
-                    glanceHandler.postDelayed(this, 5000)
+                val activeRequests = pruneExpiredGlanceRequests()
+                if (activeRequests.isEmpty()) {
+                    currentGlanceIndex = 0
+                    binding.cardGlance.visibility = View.GONE
+                    return
                 }
+                if (activeRequests.size == 1) {
+                    currentGlanceIndex = 0
+                    updateGlanceCard(activeRequests[0], 0)
+                    return
+                }
+                currentGlanceIndex = (currentGlanceIndex + 1) % activeRequests.size
+                updateGlanceCard(activeRequests[currentGlanceIndex], currentGlanceIndex)
+                glanceHandler.postDelayed(this, 5000)
             }
         }
     }
@@ -160,44 +177,101 @@ class HomeFragment : Fragment() {
         }
     }
 
+    companion object {
+        internal fun buildGlanceTimingText(
+            request: GlanceRequest,
+            nowMillis: Long = System.currentTimeMillis()
+        ): String? {
+            val neededByPart = request.neededBy.trim().takeIf { it.isNotEmpty() }?.let { "Needed by $it" }
+            val expiresPart = CampusRequestRepository.formatRemainingValidity(request, nowMillis)
+            val parts = listOfNotNull(neededByPart, expiresPart)
+            return parts.takeIf { it.isNotEmpty() }?.joinToString(" • ")
+        }
+    }
+
+    private fun pruneExpiredGlanceRequests(nowMillis: Long = System.currentTimeMillis()): List<GlanceRequest> {
+        val active = CampusRequestRepository.normalizeActiveRequests(glanceRequests, nowMillis)
+            .filter { it.id !in fulfilledRequestIds }
+        if (active != glanceRequests) {
+            glanceRequests.clear()
+            glanceRequests.addAll(active)
+        }
+        return active
+    }
+
+    private fun refreshVisibleGlanceRequests(nowMillis: Long = System.currentTimeMillis()) {
+        if (_binding == null) return
+        glanceHandler.removeCallbacks(glanceRunnable)
+        val activeRequests = pruneExpiredGlanceRequests(nowMillis)
+        if (activeRequests.isEmpty()) {
+            currentGlanceIndex = 0
+            binding.cardGlance.visibility = View.GONE
+            return
+        }
+        currentGlanceIndex %= activeRequests.size
+        updateGlanceCard(activeRequests[currentGlanceIndex], currentGlanceIndex)
+        if (activeRequests.size > 1) {
+            glanceHandler.postDelayed(glanceRunnable, 5000)
+        }
+    }
+
     @SuppressLint("ClickableViewAccessibility")
     private fun setupGlanceCard() {
-        val activeRequests = glanceRequests.filter { it.state.equals("ACTIVE", ignoreCase = true) }
-        if (activeRequests.isNotEmpty()) {
-            updateGlanceCard(activeRequests[0], 0)
-            if (activeRequests.size > 1) {
-                glanceHandler.removeCallbacks(glanceRunnable)
-                glanceHandler.postDelayed(glanceRunnable, 5000)
-            }
-        } else {
-            binding.cardGlance.visibility = View.GONE
-        }
+        refreshVisibleGlanceRequests()
 
         binding.btnGlanceHelp.setOnClickListener {
-            val currentActive = glanceRequests.filter { it.state.equals("ACTIVE", ignoreCase = true) }
-            if (currentActive.isNotEmpty()) {
-                val req = currentActive[currentGlanceIndex % currentActive.size]
-                val helpSheet = HelpRequestBottomSheetFragment(req) { fulfilledReq ->
+            val now = System.currentTimeMillis()
+            val previousCandidate = glanceRequests.getOrNull(currentGlanceIndex)
+            val currentActive = pruneExpiredGlanceRequests(now)
+
+            if (previousCandidate != null && !CampusRequestRepository.isRequestActive(previousCandidate, now)) {
+                Toast.makeText(
+                    requireContext(),
+                    "This request has expired and is no longer active.",
+                    Toast.LENGTH_SHORT
+                ).show()
+                refreshVisibleGlanceRequests(now)
+                return@setOnClickListener
+            }
+
+            if (currentActive.isEmpty()) {
+                refreshVisibleGlanceRequests(now)
+                Toast.makeText(
+                    requireContext(),
+                    "This request has expired and is no longer active.",
+                    Toast.LENGTH_SHORT
+                ).show()
+                return@setOnClickListener
+            }
+
+            val req = currentActive[currentGlanceIndex % currentActive.size]
+            if (!CampusRequestRepository.isRequestActive(req, now)) {
+                refreshVisibleGlanceRequests(now)
+                Toast.makeText(
+                    requireContext(),
+                    "This request has expired and is no longer active.",
+                    Toast.LENGTH_SHORT
+                ).show()
+                return@setOnClickListener
+            }
+
+            val helpSheet = HelpRequestBottomSheetFragment(
+                request = req,
+                onMarkFulfilled = { fulfilledReq ->
                     fulfilledRequestIds.add(fulfilledReq.id)
                     CampusRequestRepository.markRequestFulfilled(fulfilledReq)
                     val idx = glanceRequests.indexOfFirst { it.id == fulfilledReq.id }
                     if (idx != -1) {
                         glanceRequests[idx] = fulfilledReq
                     }
-                    val remaining = glanceRequests.filter { it.state.equals("ACTIVE", ignoreCase = true) }
-                    glanceHandler.removeCallbacks(glanceRunnable)
-                    if (remaining.isNotEmpty()) {
-                        currentGlanceIndex %= remaining.size
-                        updateGlanceCard(remaining[currentGlanceIndex], currentGlanceIndex)
-                        if (remaining.size > 1) {
-                            glanceHandler.postDelayed(glanceRunnable, 5000)
-                        }
-                    } else {
-                        binding.cardGlance.visibility = View.GONE
-                    }
+                    refreshVisibleGlanceRequests()
+                },
+                onRequestExpired = { expiredReq ->
+                    glanceRequests.removeAll { it.id == expiredReq.id }
+                    refreshVisibleGlanceRequests()
                 }
-                helpSheet.show(childFragmentManager, "HelpRequestSheet")
-            }
+            )
+            helpSheet.show(childFragmentManager, "HelpRequestSheet")
         }
 
         // Pause auto-rotation when touched/swiped, resume on release
@@ -207,7 +281,7 @@ class HomeFragment : Fragment() {
                     glanceHandler.removeCallbacks(glanceRunnable)
                 }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                    val activeCount = glanceRequests.count { it.state.equals("ACTIVE", ignoreCase = true) }
+                    val activeCount = pruneExpiredGlanceRequests().size
                     if (activeCount > 1) {
                         glanceHandler.removeCallbacks(glanceRunnable)
                         glanceHandler.postDelayed(glanceRunnable, 5000)
@@ -219,7 +293,8 @@ class HomeFragment : Fragment() {
     }
 
     private fun updateGlanceCard(req: GlanceRequest, index: Int) {
-        val activeRequests = glanceRequests.filter { it.state == "ACTIVE" }
+        val now = System.currentTimeMillis()
+        val activeRequests = pruneExpiredGlanceRequests(now)
         if (activeRequests.isEmpty()) {
             binding.cardGlance.visibility = View.GONE
             return
@@ -244,10 +319,11 @@ class HomeFragment : Fragment() {
         binding.tvGlanceAvatar.setOnClickListener(openRequesterProfile)
         binding.tvGlanceLocation.setOnClickListener(openRequesterProfile)
 
-        // Needed By Information (Contextual)
-        if (req.neededBy.isNotBlank()) {
+        // Needed By & Remaining Validity Information (Contextual)
+        val timingText = buildGlanceTimingText(req, now)
+        if (timingText != null) {
             binding.tvGlanceNeededBy.visibility = View.VISIBLE
-            binding.tvGlanceNeededBy.text = "Needed by ${req.neededBy}"
+            binding.tvGlanceNeededBy.text = timingText
         } else {
             binding.tvGlanceNeededBy.visibility = View.GONE
         }
@@ -288,8 +364,13 @@ class HomeFragment : Fragment() {
     }
 
     private fun applyRemoteCampusRequests(remoteRequests: List<GlanceRequest>) {
-        val visibleRequests = remoteRequests.filter { it.id !in fulfilledRequestIds }
-        if (visibleRequests == glanceRequests) return
+        val now = System.currentTimeMillis()
+        val visibleRequests = CampusRequestRepository.normalizeActiveRequests(remoteRequests, now)
+            .filter { it.id !in fulfilledRequestIds }
+        if (visibleRequests == glanceRequests) {
+            refreshVisibleGlanceRequests(now)
+            return
+        }
 
         val previousIds = glanceRequests.mapTo(mutableSetOf()) { it.id }
         val currentRequestId = glanceRequests.getOrNull(currentGlanceIndex)?.id
@@ -318,11 +399,14 @@ class HomeFragment : Fragment() {
     }
 
     fun addCampusRequest(request: GlanceRequest) {
-        if (request.id.isBlank() || request.item.isBlank() || !request.state.equals("ACTIVE", ignoreCase = true)) {
+        val now = System.currentTimeMillis()
+        if (!CampusRequestRepository.isRequestActive(request, now)) {
+            refreshVisibleGlanceRequests(now)
             return
         }
         fulfilledRequestIds.remove(request.id)
-        val merged = CampusRequestRepository.upsertActiveRequest(glanceRequests, request)
+        val merged = CampusRequestRepository.upsertActiveRequest(glanceRequests, request, now)
+            .filter { it.id !in fulfilledRequestIds }
         glanceRequests.clear()
         glanceRequests.addAll(merged)
 
@@ -666,6 +750,7 @@ class HomeFragment : Fragment() {
     }
 
     private fun observeFirestoreItems() {
+        ExchangeRepository.registerListener(exchangeListener)
         feedRegistration?.remove()
         feedRegistration = ItemRepository.observeAllItems { state ->
             if (_binding == null || !isAdded) return@observeAllItems
@@ -673,13 +758,9 @@ class HomeFragment : Fragment() {
             isFeedLoading = state.isLoading
             feedError = state.error
 
-            val availableRemote = state.items.filter { it.isAvailable }
-
-            val itemsChanged = availableRemote != allItems
-            if (itemsChanged) {
-                allItems.clear()
-                allItems.addAll(availableRemote)
-            }
+            cachedFeedItems.clear()
+            cachedFeedItems.addAll(state.items)
+            refreshAvailableItemsFromCache()
 
             if (state.error != null && allItems.isNotEmpty()) {
                 val msg = state.error.localizedMessage ?: "Failed to refresh listings"
@@ -691,7 +772,15 @@ class HomeFragment : Fragment() {
                 lastToastErrorMessage = null
             }
 
-            applyFilters(forceAdapterRefresh = itemsChanged)
+            applyFilters(forceAdapterRefresh = false)
+        }
+    }
+
+    private fun refreshAvailableItemsFromCache(nowMillis: Long = System.currentTimeMillis()) {
+        val availableItems = ItemRepository.filterBorrowableItems(cachedFeedItems, nowMillis = nowMillis)
+        if (availableItems != allItems) {
+            allItems.clear()
+            allItems.addAll(availableItems)
         }
     }
 
@@ -763,12 +852,16 @@ class HomeFragment : Fragment() {
     }
 
     fun addNewItem(item: CampusItem) {
-        if (item.id.isBlank() || !item.isAvailable) return
-        if (allItems.any { it.id == item.id }) return
-        allItems.add(0, item)
+        if (item.id.isBlank()) return
+        if (cachedFeedItems.none { it.id == item.id }) {
+            cachedFeedItems.add(0, item)
+        }
+        refreshAvailableItemsFromCache()
         if (_binding != null) {
             applyFilters(forceAdapterRefresh = false)
-            binding.rvCampusItems.scrollToPosition(0)
+            if (allItems.any { it.id == item.id }) {
+                binding.rvCampusItems.scrollToPosition(0)
+            }
         }
     }
 
@@ -782,11 +875,7 @@ class HomeFragment : Fragment() {
         if (_binding != null) {
             NotificationRepository.startListening()
             updateNotificationBadge()
-            val activeRequests = glanceRequests.filter { it.state.equals("ACTIVE", ignoreCase = true) }
-            if (activeRequests.size > 1) {
-                glanceHandler.removeCallbacks(glanceRunnable)
-                glanceHandler.postDelayed(glanceRunnable, 5000)
-            }
+            refreshAvailableItemsFromCache()
             var refreshedFilters = false
             val ctx = context
             if (ctx != null) {
@@ -811,6 +900,7 @@ class HomeFragment : Fragment() {
             if (!refreshedFilters) {
                 applyFilters(forceAdapterRefresh = false)
             }
+            refreshVisibleGlanceRequests()
         }
     }
 
@@ -819,6 +909,7 @@ class HomeFragment : Fragment() {
         locationFetchJob?.cancel()
         locationFetchJob = null
         glanceHandler.removeCallbacks(glanceRunnable)
+        ExchangeRepository.unregisterListener(exchangeListener)
         NotificationRepository.unregisterListener(notificationListener)
         feedRegistration?.remove()
         feedRegistration = null
@@ -850,10 +941,11 @@ internal object HomeLocationCoordinator {
         selectedCategory: String?,
         filterCriteria: FilterCriteria,
         deviceLat: Double?,
-        deviceLon: Double?
+        deviceLon: Double?,
+        nowMillis: Long = System.currentTimeMillis()
     ): HomeDisplayState {
         val normalizedQuery = query.trim().lowercase()
-        val borrowableItems = allItems.filter { it.isAvailable }
+        val borrowableItems = ItemRepository.filterBorrowableItems(allItems, nowMillis = nowMillis)
 
         val filtered = borrowableItems.filter { item ->
             val matchesQuery = normalizedQuery.isEmpty() ||

@@ -22,6 +22,7 @@ import com.borrowbuddy.app.adapter.CampusItemAdapter
 import com.borrowbuddy.app.adapter.TrendingItemAdapter
 import com.borrowbuddy.app.databinding.FragmentExploreBinding
 import com.borrowbuddy.app.model.CampusItem
+import com.borrowbuddy.app.model.ExchangeRepository
 import com.borrowbuddy.app.model.ItemRepository
 import com.borrowbuddy.app.util.CampusLocationHelper
 import com.borrowbuddy.app.util.CampusLocationResolver
@@ -37,6 +38,7 @@ class ExploreFragment : Fragment() {
     private val binding get() = _binding!!
 
     // Master dataset across entire campus marketplace (backed by ItemRepository shared Firestore listener)
+    private val cachedFeedItems = mutableListOf<CampusItem>()
     private val allExploreItems = mutableListOf<CampusItem>()
     private val displayedItems = mutableListOf<CampusItem>()
     private val trendingItems = mutableListOf<CampusItem>()
@@ -45,6 +47,14 @@ class ExploreFragment : Fragment() {
     private lateinit var trendingAdapter: TrendingItemAdapter
 
     private var feedRegistration: ListenerRegistration? = null
+    private val exchangeListener: () -> Unit = {
+        activity?.runOnUiThread {
+            if (_binding != null && isAdded) {
+                refreshAvailableItemsFromCache()
+                applyFiltersAndSort(forceAdapterRefresh = false)
+            }
+        }
+    }
     private var isFeedLoading: Boolean = true
     private var feedError: Exception? = null
     private var lastToastErrorMessage: String? = null
@@ -574,10 +584,11 @@ class ExploreFragment : Fragment() {
         updateCategoryTilesUI()
         syncQuickChipsUI()
         updateLocationStatusBanner()
-        applyFiltersAndSort()
+        applyFiltersAndSort(forceAdapterRefresh = false)
     }
 
     private fun observeExploreItems() {
+        ExchangeRepository.registerListener(exchangeListener)
         feedRegistration?.remove()
         feedRegistration = ItemRepository.observeAllItems { state ->
             if (_binding == null || !isAdded) return@observeAllItems
@@ -585,21 +596,9 @@ class ExploreFragment : Fragment() {
             isFeedLoading = state.isLoading
             feedError = state.error
 
-            val availableRemote = state.items.filter { it.isAvailable }
-            val itemsChanged = availableRemote != allExploreItems
-            if (itemsChanged) {
-                allExploreItems.clear()
-                allExploreItems.addAll(availableRemote)
-
-                val nextTrending = availableRemote
-                    .filter { it.rating.contains("5.0") || it.rating.contains("4.9") }
-                    .take(5)
-                if (nextTrending != trendingItems) {
-                    trendingItems.clear()
-                    trendingItems.addAll(nextTrending)
-                    trendingAdapter.notifyDataSetChanged()
-                }
-            }
+            cachedFeedItems.clear()
+            cachedFeedItems.addAll(state.items)
+            refreshAvailableItemsFromCache()
 
             if (state.error != null && allExploreItems.isNotEmpty()) {
                 val msg = state.error.localizedMessage ?: "Failed to refresh listings"
@@ -611,7 +610,15 @@ class ExploreFragment : Fragment() {
                 lastToastErrorMessage = null
             }
 
-            applyFiltersAndSort(forceAdapterRefresh = itemsChanged)
+            applyFiltersAndSort(forceAdapterRefresh = false)
+        }
+    }
+
+    private fun refreshAvailableItemsFromCache(nowMillis: Long = System.currentTimeMillis()) {
+        val availableRemote = ItemRepository.filterBorrowableItems(cachedFeedItems, nowMillis = nowMillis)
+        if (availableRemote != allExploreItems) {
+            allExploreItems.clear()
+            allExploreItems.addAll(availableRemote)
         }
     }
 
@@ -619,6 +626,7 @@ class ExploreFragment : Fragment() {
         super.onResume()
         if (_binding == null) return
 
+        refreshAvailableItemsFromCache()
         var refreshedFilters = false
 
         val ctx = context
@@ -650,6 +658,7 @@ class ExploreFragment : Fragment() {
         super.onDestroyView()
         locationFetchJob?.cancel()
         locationFetchJob = null
+        ExchangeRepository.unregisterListener(exchangeListener)
         feedRegistration?.remove()
         feedRegistration = null
         _binding = null
@@ -680,10 +689,11 @@ internal object ExploreLocationCoordinator {
         selectedCategory: String?,
         filterCriteria: ExploreFilterCriteria,
         deviceLat: Double?,
-        deviceLon: Double?
+        deviceLon: Double?,
+        nowMillis: Long = System.currentTimeMillis()
     ): ExploreDisplayState {
         val normalizedQuery = searchQuery.trim().lowercase()
-        val borrowableItems = allExploreItems.filter { it.isAvailable }
+        val borrowableItems = ItemRepository.filterBorrowableItems(allExploreItems, nowMillis = nowMillis)
 
         val filtered = borrowableItems.filter { item ->
             val matchesQuery = normalizedQuery.isEmpty() ||
