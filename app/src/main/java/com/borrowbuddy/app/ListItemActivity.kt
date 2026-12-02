@@ -25,13 +25,29 @@ import com.borrowbuddy.app.util.CampusPickupLocationDirectory
 import com.borrowbuddy.app.util.CloudinaryConfig
 import com.borrowbuddy.app.util.CloudinaryUploader
 import com.borrowbuddy.app.util.ItemPhotoHelper
+import com.borrowbuddy.app.util.TimeManagementHelper
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.firestore.FirebaseFirestore
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
-import java.util.Calendar
+import java.time.LocalDate
+import java.time.LocalTime
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+import java.util.Locale
+
+data class ListingAvailabilitySelection(
+    val availabilityMode: String,
+    val availableFromMillis: Long?,
+    val availableUntilMillis: Long?
+)
+
+sealed class AvailabilityResolutionResult {
+    data class Valid(val selection: ListingAvailabilitySelection) : AvailabilityResolutionResult()
+    data class Invalid(val errorMessage: String) : AvailabilityResolutionResult()
+}
 
 class ListItemActivity : AppCompatActivity() {
 
@@ -65,12 +81,13 @@ class ListItemActivity : AppCompatActivity() {
     private val pickupLocations: List<CampusPickupLocation> = availablePickupLocations()
     private var selectedPickupLocation: CampusPickupLocation? = null
 
-    // Availability State
-    private var availDateStr = "Today"
-    private var availStartTimeStr = "9:00 AM"
-    private var availEndTimeStr = "5:00 PM"
-    private var availStartDateStr = "Today"
-    private var availEndDateStr = "In 3 Days"
+    // Availability State (backed by explicit java.time values, validated against current time on publish)
+    private var selectedAvailabilityMode: String = CampusItem.AVAILABILITY_MODE_MANUAL
+    private var availStartDate: LocalDate? = null
+    private var availEndDate: LocalDate? = null
+    private var availTimeDate: LocalDate? = null
+    private var availStartTime: LocalTime? = null
+    private var availEndTime: LocalTime? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -80,7 +97,7 @@ class ListItemActivity : AppCompatActivity() {
         setupHeader()
         setupPhotoPicker()
         setupPricingToggle()
-        setupAvailabilityControls()
+        setupAvailabilityControls(savedInstanceState)
         setupPickupLocationSelector(savedInstanceState?.getString(STATE_SELECTED_PICKUP_LOCATION_ID))
         setupPublishAction()
     }
@@ -90,6 +107,12 @@ class ListItemActivity : AppCompatActivity() {
         selectedPickupLocation?.id?.let { locationId ->
             outState.putString(STATE_SELECTED_PICKUP_LOCATION_ID, locationId)
         }
+        outState.putString(STATE_AVAILABILITY_MODE, selectedAvailabilityMode)
+        availStartDate?.let { outState.putString(STATE_AVAIL_START_DATE, it.toString()) }
+        availEndDate?.let { outState.putString(STATE_AVAIL_END_DATE, it.toString()) }
+        availTimeDate?.let { outState.putString(STATE_AVAIL_TIME_DATE, it.toString()) }
+        availStartTime?.let { outState.putString(STATE_AVAIL_START_TIME, it.toString()) }
+        availEndTime?.let { outState.putString(STATE_AVAIL_END_TIME, it.toString()) }
     }
 
     private fun setupHeader() {
@@ -186,94 +209,148 @@ class ListItemActivity : AppCompatActivity() {
         }
     }
 
-    private fun setupAvailabilityControls() {
-        binding.rgAvailability.setOnCheckedChangeListener { _, checkedId ->
-            when (checkedId) {
-                R.id.rbAvailTime -> {
+    private fun setupAvailabilityControls(savedInstanceState: Bundle?) {
+        val zoneId = ZoneId.systemDefault()
+        val today = LocalDate.now(zoneId)
+
+        selectedAvailabilityMode = ItemRepository.normalizeAvailabilityMode(
+            savedInstanceState?.getString(STATE_AVAILABILITY_MODE)
+        )
+        availStartDate = parseSavedLocalDate(savedInstanceState?.getString(STATE_AVAIL_START_DATE)) ?: today
+        availEndDate = parseSavedLocalDate(savedInstanceState?.getString(STATE_AVAIL_END_DATE)) ?: today.plusDays(3)
+        availTimeDate = parseSavedLocalDate(savedInstanceState?.getString(STATE_AVAIL_TIME_DATE)) ?: today
+        availStartTime = parseSavedLocalTime(savedInstanceState?.getString(STATE_AVAIL_START_TIME)) ?: LocalTime.of(9, 0)
+        availEndTime = parseSavedLocalTime(savedInstanceState?.getString(STATE_AVAIL_END_TIME)) ?: LocalTime.of(17, 0)
+
+        fun updateAvailabilityPickerVisibility(mode: String) {
+            when (mode) {
+                CampusItem.AVAILABILITY_MODE_TIME_WINDOW -> {
                     binding.layoutAvailTimePicker.visibility = View.VISIBLE
                     binding.layoutAvailDatePicker.visibility = View.GONE
                 }
-                R.id.rbAvailDate -> {
+                CampusItem.AVAILABILITY_MODE_DATE_RANGE -> {
                     binding.layoutAvailTimePicker.visibility = View.GONE
                     binding.layoutAvailDatePicker.visibility = View.VISIBLE
                 }
                 else -> {
-                    // Manual pause
                     binding.layoutAvailTimePicker.visibility = View.GONE
                     binding.layoutAvailDatePicker.visibility = View.GONE
                 }
             }
         }
 
-        val cal = Calendar.getInstance()
+        fun syncPickerLabels() {
+            val dateFormatter = DateTimeFormatter.ofPattern("dd MMM yyyy", Locale.US)
+            val timeFormatter = DateTimeFormatter.ofPattern("h:mm a", Locale.US)
+
+            binding.btnAvailStartDate.text = "Start: ${availStartDate?.format(dateFormatter) ?: "Select"}"
+            binding.btnAvailEndDate.text = "End: ${availEndDate?.format(dateFormatter) ?: "Select"}"
+            binding.btnAvailTimeDate.text = "Date: ${availTimeDate?.format(dateFormatter) ?: "Select"}"
+            binding.btnAvailStartTime.text = "From: ${availStartTime?.format(timeFormatter) ?: "Select"}"
+            binding.btnAvailEndTime.text = "Until: ${availEndTime?.format(timeFormatter) ?: "Select"}"
+        }
+
+        when (selectedAvailabilityMode) {
+            CampusItem.AVAILABILITY_MODE_TIME_WINDOW -> binding.rbAvailTime.isChecked = true
+            CampusItem.AVAILABILITY_MODE_DATE_RANGE -> binding.rbAvailDate.isChecked = true
+            else -> binding.rbAvailManual.isChecked = true
+        }
+        updateAvailabilityPickerVisibility(selectedAvailabilityMode)
+        syncPickerLabels()
+
+        binding.rgAvailability.setOnCheckedChangeListener { _, checkedId ->
+            selectedAvailabilityMode = when (checkedId) {
+                R.id.rbAvailTime -> CampusItem.AVAILABILITY_MODE_TIME_WINDOW
+                R.id.rbAvailDate -> CampusItem.AVAILABILITY_MODE_DATE_RANGE
+                else -> CampusItem.AVAILABILITY_MODE_MANUAL
+            }
+            binding.tvAvailabilityError.visibility = View.GONE
+            updateAvailabilityPickerVisibility(selectedAvailabilityMode)
+        }
 
         // Time Mode Pickers
         binding.btnAvailTimeDate.setOnClickListener {
+            val initial = availTimeDate ?: today
             DatePickerDialog(
                 this,
                 { _, year, month, dayOfMonth ->
-                    availDateStr = "$dayOfMonth/${month + 1}/$year"
-                    binding.btnAvailTimeDate.text = "Date: $availDateStr"
+                    availTimeDate = LocalDate.of(year, month + 1, dayOfMonth)
+                    binding.tvAvailabilityError.visibility = View.GONE
+                    syncPickerLabels()
                 },
-                cal.get(Calendar.YEAR),
-                cal.get(Calendar.MONTH),
-                cal.get(Calendar.DAY_OF_MONTH)
+                initial.year,
+                initial.monthValue - 1,
+                initial.dayOfMonth
             ).show()
         }
 
         binding.btnAvailStartTime.setOnClickListener {
+            val initial = availStartTime ?: LocalTime.of(9, 0)
             TimePickerDialog(
                 this,
                 { _, hourOfDay, minute ->
-                    val amPm = if (hourOfDay < 12) "AM" else "PM"
-                    val hour12 = if (hourOfDay % 12 == 0) 12 else hourOfDay % 12
-                    val minStr = if (minute < 10) "0$minute" else "$minute"
-                    availStartTimeStr = "$hour12:$minStr $amPm"
-                    binding.btnAvailStartTime.text = "From: $availStartTimeStr"
+                    availStartTime = LocalTime.of(hourOfDay, minute)
+                    binding.tvAvailabilityError.visibility = View.GONE
+                    syncPickerLabels()
                 },
-                9, 0, false
+                initial.hour, initial.minute, false
             ).show()
         }
 
         binding.btnAvailEndTime.setOnClickListener {
+            val initial = availEndTime ?: LocalTime.of(17, 0)
             TimePickerDialog(
                 this,
                 { _, hourOfDay, minute ->
-                    val amPm = if (hourOfDay < 12) "AM" else "PM"
-                    val hour12 = if (hourOfDay % 12 == 0) 12 else hourOfDay % 12
-                    val minStr = if (minute < 10) "0$minute" else "$minute"
-                    availEndTimeStr = "$hour12:$minStr $amPm"
-                    binding.btnAvailEndTime.text = "Until: $availEndTimeStr"
+                    availEndTime = LocalTime.of(hourOfDay, minute)
+                    binding.tvAvailabilityError.visibility = View.GONE
+                    syncPickerLabels()
                 },
-                17, 0, false
+                initial.hour, initial.minute, false
             ).show()
         }
 
         // Date Mode Pickers
         binding.btnAvailStartDate.setOnClickListener {
+            val initial = availStartDate ?: today
             DatePickerDialog(
                 this,
                 { _, year, month, dayOfMonth ->
-                    availStartDateStr = "$dayOfMonth/${month + 1}/$year"
-                    binding.btnAvailStartDate.text = "Start: $availStartDateStr"
+                    availStartDate = LocalDate.of(year, month + 1, dayOfMonth)
+                    binding.tvAvailabilityError.visibility = View.GONE
+                    syncPickerLabels()
                 },
-                cal.get(Calendar.YEAR),
-                cal.get(Calendar.MONTH),
-                cal.get(Calendar.DAY_OF_MONTH)
+                initial.year,
+                initial.monthValue - 1,
+                initial.dayOfMonth
             ).show()
         }
 
         binding.btnAvailEndDate.setOnClickListener {
+            val initial = availEndDate ?: today.plusDays(3)
             DatePickerDialog(
                 this,
                 { _, year, month, dayOfMonth ->
-                    availEndDateStr = "$dayOfMonth/${month + 1}/$year"
-                    binding.btnAvailEndDate.text = "End: $availEndDateStr"
+                    availEndDate = LocalDate.of(year, month + 1, dayOfMonth)
+                    binding.tvAvailabilityError.visibility = View.GONE
+                    syncPickerLabels()
                 },
-                cal.get(Calendar.YEAR),
-                cal.get(Calendar.MONTH),
-                cal.get(Calendar.DAY_OF_MONTH) + 3
+                initial.year,
+                initial.monthValue - 1,
+                initial.dayOfMonth
             ).show()
+        }
+    }
+
+    private fun parseSavedLocalDate(raw: String?): LocalDate? {
+        return raw?.trim()?.takeIf { it.isNotEmpty() }?.let {
+            try { LocalDate.parse(it) } catch (_: Exception) { null }
+        }
+    }
+
+    private fun parseSavedLocalTime(raw: String?): LocalTime? {
+        return raw?.trim()?.takeIf { it.isNotEmpty() }?.let {
+            try { LocalTime.parse(it) } catch (_: Exception) { null }
         }
     }
 
@@ -302,6 +379,31 @@ class ListItemActivity : AppCompatActivity() {
             binding.etItemName.requestFocus()
             return
         }
+
+        val currentAvailabilityMode = when (binding.rgAvailability.checkedRadioButtonId) {
+            R.id.rbAvailTime -> CampusItem.AVAILABILITY_MODE_TIME_WINDOW
+            R.id.rbAvailDate -> CampusItem.AVAILABILITY_MODE_DATE_RANGE
+            R.id.rbAvailManual -> CampusItem.AVAILABILITY_MODE_MANUAL
+            else -> selectedAvailabilityMode
+        }
+        val availabilityResult = resolveAvailabilitySelection(
+            mode = currentAvailabilityMode,
+            dateRangeStart = availStartDate,
+            dateRangeEnd = availEndDate,
+            timeWindowDate = availTimeDate,
+            timeWindowStart = availStartTime,
+            timeWindowEnd = availEndTime,
+            nowMillis = System.currentTimeMillis()
+        )
+        if (availabilityResult is AvailabilityResolutionResult.Invalid) {
+            binding.tvAvailabilityError.text = availabilityResult.errorMessage
+            binding.tvAvailabilityError.visibility = View.VISIBLE
+            binding.rgAvailability.requestFocus()
+            Toast.makeText(this, availabilityResult.errorMessage, Toast.LENGTH_SHORT).show()
+            return
+        }
+        binding.tvAvailabilityError.visibility = View.GONE
+        val validAvailability = (availabilityResult as AvailabilityResolutionResult.Valid).selection
 
         if (validPickupLocation == null) {
             selectedPickupLocation = null
@@ -494,7 +596,10 @@ class ListItemActivity : AppCompatActivity() {
                     createdAt = now,
                     isAvailable = true,
                     updatedAt = now,
-                    pickupLocationId = validPickupLocation.id
+                    pickupLocationId = validPickupLocation.id,
+                    availabilityMode = validAvailability.availabilityMode,
+                    availableFromMillis = validAvailability.availableFromMillis,
+                    availableUntilMillis = validAvailability.availableUntilMillis
                 )
 
                 // Write complete item data to Firestore via ItemRepository
@@ -542,6 +647,98 @@ class ListItemActivity : AppCompatActivity() {
 
     companion object {
         private const val STATE_SELECTED_PICKUP_LOCATION_ID = "state_selected_pickup_location_id"
+        private const val STATE_AVAILABILITY_MODE = "state_availability_mode"
+        private const val STATE_AVAIL_START_DATE = "state_avail_start_date"
+        private const val STATE_AVAIL_END_DATE = "state_avail_end_date"
+        private const val STATE_AVAIL_TIME_DATE = "state_avail_time_date"
+        private const val STATE_AVAIL_START_TIME = "state_avail_start_time"
+        private const val STATE_AVAIL_END_TIME = "state_avail_end_time"
+
+        internal fun resolveAvailabilitySelection(
+            mode: String,
+            dateRangeStart: LocalDate?,
+            dateRangeEnd: LocalDate?,
+            timeWindowDate: LocalDate?,
+            timeWindowStart: LocalTime?,
+            timeWindowEnd: LocalTime?,
+            nowMillis: Long,
+            zoneId: ZoneId = ZoneId.systemDefault()
+        ): AvailabilityResolutionResult {
+            return when (mode) {
+                CampusItem.AVAILABILITY_MODE_MANUAL -> {
+                    AvailabilityResolutionResult.Valid(
+                        ListingAvailabilitySelection(
+                            availabilityMode = CampusItem.AVAILABILITY_MODE_MANUAL,
+                            availableFromMillis = null,
+                            availableUntilMillis = null
+                        )
+                    )
+                }
+                CampusItem.AVAILABILITY_MODE_DATE_RANGE -> {
+                    if (dateRangeStart == null || dateRangeEnd == null) {
+                        return AvailabilityResolutionResult.Invalid(
+                            "Please select both start and end dates"
+                        )
+                    }
+                    if (dateRangeEnd.isBefore(dateRangeStart)) {
+                        return AvailabilityResolutionResult.Invalid(
+                            "End date must be on or after start date"
+                        )
+                    }
+                    val startMillis = TimeManagementHelper.startOfLocalDayMillis(dateRangeStart, zoneId)
+                    val endMillis = TimeManagementHelper.endOfLocalDayMillis(dateRangeEnd, zoneId)
+                    val validationError = TimeManagementHelper.validateAvailabilityWindow(
+                        availableFromMillis = startMillis,
+                        availableUntilMillis = endMillis,
+                        nowMillis = nowMillis
+                    )
+                    if (validationError != null) {
+                        AvailabilityResolutionResult.Invalid(validationError)
+                    } else {
+                        AvailabilityResolutionResult.Valid(
+                            ListingAvailabilitySelection(
+                                availabilityMode = CampusItem.AVAILABILITY_MODE_DATE_RANGE,
+                                availableFromMillis = startMillis,
+                                availableUntilMillis = endMillis
+                            )
+                        )
+                    }
+                }
+                CampusItem.AVAILABILITY_MODE_TIME_WINDOW -> {
+                    if (timeWindowDate == null || timeWindowStart == null || timeWindowEnd == null) {
+                        return AvailabilityResolutionResult.Invalid(
+                            "Please select date, start time, and end time"
+                        )
+                    }
+                    if (!timeWindowEnd.isAfter(timeWindowStart)) {
+                        return AvailabilityResolutionResult.Invalid(
+                            "End time must be after start time"
+                        )
+                    }
+                    val startMillis = TimeManagementHelper.localDateTimeMillis(timeWindowDate, timeWindowStart, zoneId)
+                    val endMillis = TimeManagementHelper.localDateTimeMillis(timeWindowDate, timeWindowEnd, zoneId)
+                    val validationError = TimeManagementHelper.validateAvailabilityWindow(
+                        availableFromMillis = startMillis,
+                        availableUntilMillis = endMillis,
+                        nowMillis = nowMillis
+                    )
+                    if (validationError != null) {
+                        AvailabilityResolutionResult.Invalid(validationError)
+                    } else {
+                        AvailabilityResolutionResult.Valid(
+                            ListingAvailabilitySelection(
+                                availabilityMode = CampusItem.AVAILABILITY_MODE_TIME_WINDOW,
+                                availableFromMillis = startMillis,
+                                availableUntilMillis = endMillis
+                            )
+                        )
+                    }
+                }
+                else -> {
+                    AvailabilityResolutionResult.Invalid("Unsupported availability mode: $mode")
+                }
+            }
+        }
 
         internal fun availablePickupLocations(): List<CampusPickupLocation> {
             return CampusPickupLocationDirectory.getAllLocations()

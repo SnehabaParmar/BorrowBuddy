@@ -661,6 +661,18 @@
                     app:strokeColor="@color/border_light" />
             </LinearLayout>
 
+            <TextView
+                android:id="@+id/tvAvailabilityError"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="6dp"
+                android:fontFamily="sans-serif-medium"
+                android:textColor="@color/brand_red"
+                android:textSize="11.5sp"
+                android:visibility="gone"
+                tools:text="Availability end time must be in the future."
+                tools:visibility="visible" />
+
             <!-- Informational Availability Notice -->
             <com.google.android.material.card.MaterialCardView
                 android:layout_width="match_parent"
