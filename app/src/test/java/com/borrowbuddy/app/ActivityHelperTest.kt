@@ -124,5 +124,86 @@ class ActivityHelperTest {
         // Standard date format e.g. "15 Nov 2026"
         val standardDateTs = ActivityHelper.parseActivityTimestamp("15 Nov 2026")
         assertTrue("Standard date string should parse without throwing", standardDateTs >= 0L)
+
+        // Literal "Just now" must never be treated as a real timestamp
+        assertEquals(0L, ActivityHelper.parseActivityTimestamp("Just now"))
+        assertEquals(0L, ActivityHelper.parseActivityTimestamp("  just now  "))
+    }
+
+    @Test
+    fun testNumericTimestamps_formatRequestHandoverOverdueAndSortChronologically() {
+        val istZone = java.time.ZoneId.of("Asia/Kolkata")
+        val nowMillis = java.time.ZonedDateTime.of(2026, 12, 2, 18, 0, 0, 0, istZone).toInstant().toEpochMilli()
+        val threeDaysAgo = java.time.ZonedDateTime.of(2026, 11, 29, 14, 15, 0, 0, istZone).toInstant().toEpochMilli()
+        val yesterdayMillis = java.time.ZonedDateTime.of(2026, 12, 1, 16, 30, 0, 0, istZone).toInstant().toEpochMilli()
+        val todayMorningMillis = java.time.ZonedDateTime.of(2026, 12, 2, 10, 45, 0, 0, istZone).toInstant().toEpochMilli()
+
+        // Request-related activity uses createdAtMillis rather than "Just now"
+        val awaitingItem = createTestExchange(
+            type = ExchangeType.BORROW,
+            status = ExchangeStatus.AWAITING_RESPONSE,
+            requestDate = "Just now",
+            handoverDate = ""
+        ).copy(
+            createdAtMillis = threeDaysAgo,
+            updatedAtMillis = todayMorningMillis
+        )
+        assertEquals(threeDaysAgo, ActivityHelper.getActivityTimestampMillis(awaitingItem))
+        assertEquals(
+            "29 Nov, 2:15 PM",
+            ActivityHelper.getActivityDate(awaitingItem, nowMillis = nowMillis, zoneId = istZone, locale = java.util.Locale.US)
+        )
+
+        // Handover-related activity (including OVERDUE) uses updatedAtMillis rather than "Just now"
+        val borrowedItem = createTestExchange(
+            type = ExchangeType.BORROW,
+            status = ExchangeStatus.BORROWED,
+            requestDate = "Just now",
+            handoverDate = "Just now"
+        ).copy(
+            createdAtMillis = threeDaysAgo,
+            updatedAtMillis = yesterdayMillis
+        )
+        assertEquals(yesterdayMillis, ActivityHelper.getActivityTimestampMillis(borrowedItem))
+        assertEquals(
+            "Yesterday, 4:30 PM",
+            ActivityHelper.getActivityDate(borrowedItem, nowMillis = nowMillis, zoneId = istZone, locale = java.util.Locale.US)
+        )
+
+        val overdueItem = borrowedItem.copy(
+            id = "test_overdue_numeric",
+            status = ExchangeStatus.OVERDUE,
+            updatedAtMillis = todayMorningMillis
+        )
+        assertEquals(todayMorningMillis, ActivityHelper.getActivityTimestampMillis(overdueItem))
+        assertEquals(
+            "Today, 10:45 AM",
+            ActivityHelper.getActivityDate(overdueItem, nowMillis = nowMillis, zoneId = istZone, locale = java.util.Locale.US)
+        )
+
+        // Legacy OVERDUE without numeric timestamps falls back to valid handoverDate
+        val legacyOverdue = createTestExchange(
+            type = ExchangeType.LEND,
+            status = ExchangeStatus.OVERDUE,
+            requestDate = "Yesterday, 9:00 AM",
+            handoverDate = "Today, 11:00 AM"
+        )
+        assertEquals("Today, 11:00 AM", ActivityHelper.getActivityDate(legacyOverdue, nowMillis = nowMillis, zoneId = istZone))
+
+        // Legacy record with only "Just now" and no numeric timestamps never displays "Just now"
+        val legacyJustNowOnly = createTestExchange(
+            type = ExchangeType.BORROW,
+            status = ExchangeStatus.AWAITING_RESPONSE,
+            requestDate = "Just now",
+            handoverDate = "Just now"
+        )
+        assertEquals(0L, ActivityHelper.getActivityTimestampMillis(legacyJustNowOnly))
+        assertEquals("Date unavailable", ActivityHelper.getActivityDate(legacyJustNowOnly, nowMillis = nowMillis, zoneId = istZone))
+
+        // Chronological sorting orders newest first using actual numeric timestamps instead of 0L
+        val sorted = listOf(awaitingItem, overdueItem, borrowedItem).sortedByDescending {
+            ActivityHelper.getActivityTimestampMillis(it)
+        }
+        assertEquals(listOf(overdueItem.id, borrowedItem.id, awaitingItem.id), sorted.map { it.id })
     }
 }
