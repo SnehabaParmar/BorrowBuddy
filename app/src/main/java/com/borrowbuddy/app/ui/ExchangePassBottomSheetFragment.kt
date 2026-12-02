@@ -10,12 +10,13 @@ import com.borrowbuddy.app.databinding.FragmentBottomSheetExchangePassBinding
 import com.borrowbuddy.app.model.CampusItem
 import com.borrowbuddy.app.model.ExchangeItem
 import com.borrowbuddy.app.model.ExchangeStatus
+import com.borrowbuddy.app.util.CampusLocationResolver
 import com.borrowbuddy.app.util.QRCodeHelper
 import com.google.android.material.bottomsheet.BottomSheetDialogFragment
 
 class ExchangePassBottomSheetFragment(
     private val item: CampusItem = CampusItem(),
-    private val returnTime: String = "Today, 5:00 PM",
+    private val returnTime: String = "",
     private val borrowerNote: String = "",
     private val fixedPin: String? = null,
     private val exchangeId: String = item.id,
@@ -30,9 +31,13 @@ class ExchangePassBottomSheetFragment(
         private const val ARG_PICKUP_SPOT = "arg_pickup_spot"
         private const val ARG_OWNER_NAME = "arg_owner_name"
         private const val ARG_RETURN_TIME = "arg_return_time"
+        private const val ARG_DUE_LABEL = "arg_due_label"
+        private const val ARG_AGREED_DURATION = "arg_agreed_duration"
+        private const val RETURN_TIME_UNAVAILABLE = "Return time unavailable"
 
         fun forExchange(exchange: ExchangeItem): ExchangePassBottomSheetFragment {
-            val destinationCategory = when (exchange.status) {
+            val timeInfo = ExchangeTimePresenter.buildDisplayInfo(exchange)
+            val destinationCategory = when (timeInfo.effectiveStatus) {
                 ExchangeStatus.AWAITING_RESPONSE -> "PENDING"
                 ExchangeStatus.ACCEPTED,
                 ExchangeStatus.HANDOVER_PENDING,
@@ -50,7 +55,8 @@ class ExchangePassBottomSheetFragment(
                 isFree = exchange.isFree,
                 priceLabel = exchange.priceLabel
             )
-            val resolvedReturnTime = exchange.expectedReturnDate.ifBlank { "Today, 5:00 PM" }
+            val resolvedReturnTime = timeInfo.formattedDueDateTime
+                ?: timeInfo.detailReturnValue.ifBlank { RETURN_TIME_UNAVAILABLE }
             return ExchangePassBottomSheetFragment(
                 item = campusItem,
                 returnTime = resolvedReturnTime,
@@ -67,6 +73,8 @@ class ExchangePassBottomSheetFragment(
                     putString(ARG_PICKUP_SPOT, exchange.pickupSpot)
                     putString(ARG_OWNER_NAME, exchange.ownerName)
                     putString(ARG_RETURN_TIME, resolvedReturnTime)
+                    putString(ARG_DUE_LABEL, timeInfo.passDueDisplayText)
+                    timeInfo.passAgreedDurationText?.let { putString(ARG_AGREED_DURATION, it) }
                 }
             }
         }
@@ -93,15 +101,30 @@ class ExchangePassBottomSheetFragment(
             val resolvedTitle = arguments?.getString(ARG_TITLE) ?: item.title
             val resolvedPickupSpot = arguments?.getString(ARG_PICKUP_SPOT) ?: item.pickupSpot
             val resolvedOwnerName = arguments?.getString(ARG_OWNER_NAME) ?: item.ownerName
-            val resolvedReturnTime = arguments?.getString(ARG_RETURN_TIME) ?: returnTime
+            val resolvedReturnTime = (arguments?.getString(ARG_RETURN_TIME) ?: returnTime)
+                .ifBlank { RETURN_TIME_UNAVAILABLE }
+            val resolvedDueLabel = arguments?.getString(ARG_DUE_LABEL)
+                ?: if (resolvedReturnTime == RETURN_TIME_UNAVAILABLE) {
+                    RETURN_TIME_UNAVAILABLE
+                } else {
+                    "Due: $resolvedReturnTime"
+                }
+            val resolvedAgreedDuration = arguments?.getString(ARG_AGREED_DURATION)
             val resolvedCategory = arguments?.getString(ARG_TARGET_CATEGORY) ?: targetCategory
 
             val qrPayload = QRCodeHelper.buildHandoverPayload(resolvedExchangeId, pin)
-            val zoneName = resolvedPickupSpot.split("•").first().trim()
+            val zoneName = CampusLocationResolver.sanitizePickupSpotForDisplay(resolvedPickupSpot)
 
             tvPassItemTitle.text = resolvedTitle
-            tvPassDueTime.text = "Due: $resolvedReturnTime"
+            tvPassDueTime.text = resolvedDueLabel
             tvPassSpot.text = "Handover Spot: $zoneName"
+
+            if (!resolvedAgreedDuration.isNullOrBlank()) {
+                tvPassAgreedDuration.text = resolvedAgreedDuration
+                tvPassAgreedDuration.visibility = View.VISIBLE
+            } else {
+                tvPassAgreedDuration.visibility = View.GONE
+            }
 
             if (qrPayload == null) {
                 ivHandoverQR.setImageDrawable(null)

@@ -517,4 +517,50 @@ class NotificationRepositoryTest {
             NotificationRepository.resetPublishCacheForTesting()
         }
     }
+
+    @Test
+    fun testBuildExchangeNotificationPayload_borrowedUsesComputedDeadlineAndAvoidsToday5Pm() {
+        val zone = java.time.ZoneId.systemDefault()
+        val handoverAt = java.time.ZonedDateTime.of(2026, 12, 2, 10, 0, 0, 0, zone).toInstant().toEpochMilli()
+        val durationMillis = 4L * com.borrowbuddy.app.util.TimeManagementHelper.MILLIS_PER_HOUR
+        val expectedFormattedDue = com.borrowbuddy.app.util.TimeManagementHelper.formatDateTime(
+            handoverAt + durationMillis,
+            zone,
+            java.util.Locale.US
+        )
+
+        val newBorrowed = sampleExchange.copy(
+            status = ExchangeStatus.BORROWED,
+            expectedReturnDate = "Within 4 hours of pickup",
+            requestedDurationMillis = durationMillis,
+            updatedAtMillis = handoverAt
+        )
+        val newPayload = NotificationRepository.buildExchangeNotificationPayload(
+            exchange = newBorrowed,
+            newStatus = ExchangeStatus.BORROWED,
+            actorUid = "uid_owner",
+            timestampMillis = handoverAt
+        )
+        assertNotNull(newPayload)
+        val newDesc = newPayload!!.second["description"] as String
+        assertTrue(newDesc.contains("Due $expectedFormattedDue"))
+        assertFalse(newDesc.contains("Today, 5:00 PM"))
+
+        val legacyBorrowed = sampleExchange.copy(
+            status = ExchangeStatus.BORROWED,
+            expectedReturnDate = "Today, 5:00 PM",
+            requestedDurationMillis = null,
+            updatedAtMillis = handoverAt
+        )
+        val legacyPayload = NotificationRepository.buildExchangeNotificationPayload(
+            exchange = legacyBorrowed,
+            newStatus = ExchangeStatus.BORROWED,
+            actorUid = "uid_owner",
+            timestampMillis = handoverAt
+        )
+        assertNotNull(legacyPayload)
+        val legacyDesc = legacyPayload!!.second["description"] as String
+        assertFalse(legacyDesc.contains("Today, 5:00 PM"))
+        assertEquals("You collected \"Scientific Calculator\" from Priya.", legacyDesc)
+    }
 }

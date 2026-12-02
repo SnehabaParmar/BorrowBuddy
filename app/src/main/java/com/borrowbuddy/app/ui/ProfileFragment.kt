@@ -22,6 +22,7 @@ import com.borrowbuddy.app.PrivacySecurityActivity
 import com.borrowbuddy.app.R
 import com.borrowbuddy.app.StudentProfileActivity
 import com.borrowbuddy.app.WelcomeActivity
+import com.borrowbuddy.app.adapter.MyListingsAdapter
 import com.borrowbuddy.app.databinding.FragmentProfileBinding
 import com.borrowbuddy.app.databinding.ItemProfileActivityBinding
 import com.borrowbuddy.app.databinding.ItemProfileListingBinding
@@ -31,6 +32,7 @@ import com.borrowbuddy.app.model.ExchangeStatus
 import com.borrowbuddy.app.model.ExchangeType
 import com.borrowbuddy.app.model.ItemRepository
 import com.borrowbuddy.app.model.NotificationRepository
+import com.borrowbuddy.app.model.OwnerListingBadgeStatus
 import com.borrowbuddy.app.model.StudentProfile
 import com.borrowbuddy.app.model.StudentProfileRepository
 import com.borrowbuddy.app.util.ActivityHelper
@@ -65,6 +67,7 @@ class ProfileFragment : Fragment() {
         val title: String,
         val category: String,
         val priceLabel: String,
+        val badgeStatus: OwnerListingBadgeStatus,
         val isAvailable: Boolean,
         val primaryImageUrl: String,
         val drawableRes: Int
@@ -197,13 +200,27 @@ class ProfileFragment : Fragment() {
     private fun populateMyListings() {
         if (_binding == null) return
         val items = StudentProfileRepository.getCurrentUserItems()
-        val signature = items.map { item ->
+        val currentUid = try {
+            auth.currentUser?.uid
+        } catch (_: Exception) {
+            null
+        } ?: StudentProfileRepository.getCurrentUserProfileFast().id
+        val nowMillis = System.currentTimeMillis()
+        val ownerStates = items.map { item ->
+            ItemRepository.resolveOwnerListingUiState(
+                item = item,
+                currentUid = currentUid,
+                nowMillis = nowMillis
+            )
+        }
+        val signature = items.mapIndexed { index, item ->
             ListingRenderSignature(
                 id = item.id,
                 title = item.title,
                 category = item.category,
                 priceLabel = item.priceLabel,
-                isAvailable = ExchangeRepository.isItemAvailable(item.id),
+                badgeStatus = ownerStates[index].badgeStatus,
+                isAvailable = item.isAvailable,
                 primaryImageUrl = item.primaryImageUrl,
                 drawableRes = item.drawableRes
             )
@@ -228,24 +245,18 @@ class ProfileFragment : Fragment() {
 
         val ctx = requireContext()
         val inflater = LayoutInflater.from(ctx)
-        val availColor = ContextCompat.getColor(ctx, R.color.brand_navy)
-        val lentColor = ContextCompat.getColor(ctx, R.color.brand_blue)
         val dividerColor = ContextCompat.getColor(ctx, R.color.border_light)
 
         items.forEachIndexed { index, item ->
             val rowBinding = ItemProfileListingBinding.inflate(inflater, container, false)
             rowBinding.tvItemTitle.text = item.title
             rowBinding.tvItemCategoryAndPrice.text = "${item.category} • ${item.priceLabel}"
-            val isAvail = signature[index].isAvailable
-            if (isAvail) {
-                rowBinding.tvItemStatus.text = "Available"
-                rowBinding.tvItemStatus.setBackgroundResource(R.drawable.bg_badge_free)
-                rowBinding.tvItemStatus.setTextColor(availColor)
-            } else {
-                rowBinding.tvItemStatus.text = "Lent Out"
-                rowBinding.tvItemStatus.setBackgroundResource(R.drawable.bg_badge_active)
-                rowBinding.tvItemStatus.setTextColor(lentColor)
-            }
+            val ownerState = ownerStates[index]
+            MyListingsAdapter.applyAvailabilityBadge(
+                badgeView = rowBinding.tvItemStatus,
+                badgeStatus = ownerState.badgeStatus,
+                label = ownerState.badgeLabel
+            )
 
             ItemPhotoHelper.loadItemPhoto(
                 context = ctx,
@@ -255,11 +266,8 @@ class ProfileFragment : Fragment() {
             )
 
             rowBinding.root.setOnClickListener {
-                Toast.makeText(
-                    ctx,
-                    "${item.title} (${if (isAvail) "Available" else "Lent Out"})",
-                    Toast.LENGTH_SHORT
-                ).show()
+                val detailSheet = ItemDetailBottomSheetFragment(item)
+                detailSheet.show(childFragmentManager, "ItemDetailFromProfile")
             }
 
             container.addView(rowBinding.root)
@@ -290,7 +298,7 @@ class ProfileFragment : Fragment() {
             emptyList()
         } else {
             allExchanges.sortedByDescending {
-                ActivityHelper.parseActivityTimestamp(ActivityHelper.getActivityDate(it))
+                ActivityHelper.getActivityTimestampMillis(it)
             }.take(4)
         }
 

@@ -1338,10 +1338,27 @@ object StudentProfileRepository {
     fun getCurrentUserItems(): List<CampusItem> = synchronized(itemsLock) { currentUserItems.toList() }
 
     /**
-     * Fetch all currently available listings for a given student.
-     * Filters out items currently involved in active exchanges.
+     * Filters student catalog listings down to items currently borrowable at [nowMillis].
      */
-    fun getAvailableItemsForStudent(studentId: String?, studentName: String?): List<CampusItem> {
+    @JvmOverloads
+    internal fun filterAvailableStudentItems(
+        items: List<CampusItem>,
+        nowMillis: Long = System.currentTimeMillis()
+    ): List<CampusItem> {
+        return ItemRepository.filterBorrowableItems(items, nowMillis = nowMillis)
+    }
+
+    /**
+     * Fetch all currently available listings for a given student.
+     * Excludes paused, upcoming, expired, and actively lent-out items without altering
+     * owner management lists ([getCurrentUserItems]).
+     */
+    @JvmOverloads
+    fun getAvailableItemsForStudent(
+        studentId: String?,
+        studentName: String?,
+        nowMillis: Long = System.currentTimeMillis()
+    ): List<CampusItem> {
         val currentUid = try {
             FirebaseAuth.getInstance().currentUser?.uid
         } catch (_: Exception) {
@@ -1364,12 +1381,13 @@ object StudentProfileRepository {
             }
         }
 
-        // Return only items that are genuinely available (not committed to an active exchange)
-        return rawList.filter { ExchangeRepository.isItemAvailable(it.id) }
+        // Return only items that are currently borrowable (respecting pauses, windows, and active exchanges)
+        return filterAvailableStudentItems(rawList, nowMillis = nowMillis)
     }
 
     /**
-     * Fetch published listings for a peer student from Firestore by their UID.
+     * Fetch currently borrowable listings for a peer student from Firestore by their UID
+     * using a single Firestore query (without extra reads).
      */
     fun fetchItemsForStudentFromFirestore(studentUid: String, onResult: (List<CampusItem>) -> Unit) {
         if (studentUid.isBlank() || studentUid.startsWith("mock_") || studentUid == "user_current") {
@@ -1380,14 +1398,8 @@ object StudentProfileRepository {
             .whereEqualTo("ownerUid", studentUid)
             .get()
             .addOnSuccessListener { snapshot ->
-                val list = mutableListOf<CampusItem>()
-                for (doc in snapshot.documents) {
-                    val item = docToCampusItem(doc)
-                    if (item != null && ExchangeRepository.isItemAvailable(item.id)) {
-                        list.add(item)
-                    }
-                }
-                onResult(list)
+                val mapped = snapshot.documents.mapNotNull { docToCampusItem(it) }
+                onResult(filterAvailableStudentItems(mapped))
             }
             .addOnFailureListener {
                 onResult(emptyList())
@@ -1404,6 +1416,35 @@ object StudentProfileRepository {
             currentUserItems.add(0, item)
         }
         notifyListeners()
+    }
+
+    /**
+     * Synchronizes an owner's local cached listing after `ItemRepository.updateItemAvailability`
+     * succeeds without performing extra Firestore reads.
+     */
+    @JvmOverloads
+    fun updateCurrentUserItemAvailability(
+        itemId: String,
+        isAvailable: Boolean,
+        updatedAtMillis: Long = System.currentTimeMillis()
+    ): Boolean {
+        if (itemId.isBlank()) return false
+        var updated = false
+        synchronized(itemsLock) {
+            val index = currentUserItems.indexOfFirst { it.id == itemId }
+            if (index >= 0) {
+                val existing = currentUserItems[index]
+                currentUserItems[index] = existing.copy(
+                    isAvailable = isAvailable,
+                    updatedAt = updatedAtMillis
+                )
+                updated = true
+            }
+        }
+        if (updated) {
+            notifyListeners()
+        }
+        return updated
     }
 
     // =========================================================================

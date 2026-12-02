@@ -509,4 +509,210 @@ class ItemRepositoryTest {
             ItemRepository.clearSession()
         }
     }
+
+    @Test
+    fun testPickupLocationId_validRoundTripPreservesPickupSpot() {
+        val original = CampusItem(
+            id = "loc_item_1",
+            title = "Digital Multimeter",
+            pickupSpot = "NRS Lab",
+            pickupLocationId = "GU_NRS_LAB"
+        )
+
+        val serialized = ItemRepository.campusItemToMap(original)
+        assertEquals("GU_NRS_LAB", serialized["pickupLocationId"])
+        assertEquals("NRS Lab", serialized["pickupSpot"])
+
+        val deserialized = ItemRepository.mapToCampusItem("loc_item_1", serialized)
+        assertNotNull(deserialized)
+        assertEquals("GU_NRS_LAB", deserialized?.pickupLocationId)
+        assertEquals("NRS Lab", deserialized?.pickupSpot)
+    }
+
+    @Test
+    fun testPickupLocationId_missingInLegacyDocumentDefaultsToNull() {
+        val legacyData = hashMapOf<String, Any>(
+            "title" to "Engineering Drafter"
+        )
+
+        val item = ItemRepository.mapToCampusItem("legacy_doc", legacyData)
+        assertNotNull(item)
+        assertNull(item?.pickupLocationId)
+        assertEquals("Campus Library", item?.pickupSpot)
+    }
+
+    @Test
+    fun testPickupLocationId_nullAndBlankValuesAreOmittedOnWriteAndNullOnRead() {
+        val withNull = CampusItem(id = "i_null", title = "Calculator", pickupLocationId = null)
+        val withEmpty = CampusItem(id = "i_empty", title = "Calculator", pickupLocationId = "")
+        val withSpaces = CampusItem(id = "i_spaces", title = "Calculator", pickupLocationId = "   ")
+
+        assertFalse(ItemRepository.campusItemToMap(withNull).containsKey("pickupLocationId"))
+        assertFalse(ItemRepository.campusItemToMap(withEmpty).containsKey("pickupLocationId"))
+        assertFalse(ItemRepository.campusItemToMap(withSpaces).containsKey("pickupLocationId"))
+
+        @Suppress("UNCHECKED_CAST")
+        val mapWithNullValue = hashMapOf<String, Any?>(
+            "title" to "Calculator",
+            "pickupLocationId" to null
+        ) as Map<String, Any>
+        val mapWithEmptyValue = hashMapOf<String, Any>(
+            "title" to "Calculator",
+            "pickupLocationId" to ""
+        )
+        val mapWithBlankValue = hashMapOf<String, Any>(
+            "title" to "Calculator",
+            "pickupLocationId" to "   "
+        )
+
+        assertNull(ItemRepository.mapToCampusItem("d_null", mapWithNullValue)?.pickupLocationId)
+        assertNull(ItemRepository.mapToCampusItem("d_empty", mapWithEmptyValue)?.pickupLocationId)
+        assertNull(ItemRepository.mapToCampusItem("d_blank", mapWithBlankValue)?.pickupLocationId)
+    }
+
+    @Test
+    fun testPickupLocationId_trimsSurroundingWhitespaceOnWriteAndRead() {
+        val item = CampusItem(
+            id = "trim_doc",
+            title = "Lab Coat",
+            pickupSpot = "Gujarat University — Main Gate",
+            pickupLocationId = "  GU_MAIN_GATE  "
+        )
+
+        val map = ItemRepository.campusItemToMap(item)
+        assertEquals("GU_MAIN_GATE", map["pickupLocationId"])
+
+        val rawMap = hashMapOf<String, Any>(
+            "title" to "Lab Coat",
+            "pickupSpot" to "Gujarat University — Main Gate",
+            "pickupLocationId" to "\t GU_MAIN_GATE \n"
+        )
+        val parsed = ItemRepository.mapToCampusItem("trim_doc", rawMap)
+        assertEquals("GU_MAIN_GATE", parsed?.pickupLocationId)
+        assertEquals("Gujarat University — Main Gate", parsed?.pickupSpot)
+    }
+
+    @Test
+    fun testPickupLocationId_unexpectedFirestoreTypesHandledAsNull() {
+        val invalidTypes = listOf<Any>(12345L, true, listOf("GU_MAIN_GATE"), mapOf("id" to "GU_MAIN_GATE"))
+
+        invalidTypes.forEachIndexed { index, rawValue ->
+            val data = hashMapOf<String, Any>(
+                "title" to "Typed Item $index",
+                "pickupSpot" to "Main Library",
+                "pickupLocationId" to rawValue
+            )
+            val parsed = ItemRepository.mapToCampusItem("bad_type_$index", data)
+            assertNotNull(parsed)
+            assertNull("Expected null pickupLocationId for ${rawValue::class.simpleName}", parsed?.pickupLocationId)
+            assertEquals("Main Library", parsed?.pickupSpot)
+        }
+    }
+
+    // ==================== AVAILABILITY WINDOW SERIALIZATION & PARSING ====================
+
+    @Test
+    fun availabilityFields_roundTripManualDateRangeAndTimeWindow() {
+        val manualItem = CampusItem(
+            id = "avail_manual",
+            title = "Tripod",
+            availabilityMode = CampusItem.AVAILABILITY_MODE_MANUAL,
+            availableFromMillis = 1_700_000_000_000L,
+            availableUntilMillis = 1_700_050_000_000L
+        )
+        val manualMap = ItemRepository.campusItemToMap(manualItem)
+        assertEquals(CampusItem.AVAILABILITY_MODE_MANUAL, manualMap["availabilityMode"])
+        assertFalse(manualMap.containsKey("availableFromMillis"))
+        assertFalse(manualMap.containsKey("availableUntilMillis"))
+
+        val parsedManual = ItemRepository.mapToCampusItem("avail_manual", manualMap)
+        assertNotNull(parsedManual)
+        assertEquals(CampusItem.AVAILABILITY_MODE_MANUAL, parsedManual?.availabilityMode)
+        assertNull(parsedManual?.availableFromMillis)
+        assertNull(parsedManual?.availableUntilMillis)
+        assertTrue(parsedManual?.isAvailable == true)
+
+        val dateRangeItem = CampusItem(
+            id = "avail_date",
+            title = "Scientific Calculator",
+            isAvailable = true,
+            availabilityMode = CampusItem.AVAILABILITY_MODE_DATE_RANGE,
+            availableFromMillis = 1_796_150_000_000L,
+            availableUntilMillis = 1_796_322_799_999L
+        )
+        val dateRangeMap = ItemRepository.campusItemToMap(dateRangeItem)
+        assertEquals(CampusItem.AVAILABILITY_MODE_DATE_RANGE, dateRangeMap["availabilityMode"])
+        assertEquals(1_796_150_000_000L, dateRangeMap["availableFromMillis"])
+        assertEquals(1_796_322_799_999L, dateRangeMap["availableUntilMillis"])
+
+        val parsedDateRange = ItemRepository.mapToCampusItem("avail_date", dateRangeMap)
+        assertNotNull(parsedDateRange)
+        assertEquals(CampusItem.AVAILABILITY_MODE_DATE_RANGE, parsedDateRange?.availabilityMode)
+        assertEquals(1_796_150_000_000L, parsedDateRange?.availableFromMillis)
+        assertEquals(1_796_322_799_999L, parsedDateRange?.availableUntilMillis)
+        assertTrue(parsedDateRange?.isAvailable == true)
+
+        val timeWindowItem = CampusItem(
+            id = "avail_time",
+            title = "Lab Kit",
+            isAvailable = false,
+            availabilityMode = CampusItem.AVAILABILITY_MODE_TIME_WINDOW,
+            availableFromMillis = 1_796_180_000_000L,
+            availableUntilMillis = 1_796_198_000_000L
+        )
+        val timeWindowMap = ItemRepository.campusItemToMap(timeWindowItem)
+        assertEquals(CampusItem.AVAILABILITY_MODE_TIME_WINDOW, timeWindowMap["availabilityMode"])
+        assertEquals(1_796_180_000_000L, timeWindowMap["availableFromMillis"])
+        assertEquals(1_796_198_000_000L, timeWindowMap["availableUntilMillis"])
+        assertEquals(false, timeWindowMap["isAvailable"])
+
+        val parsedTimeWindow = ItemRepository.mapToCampusItem("avail_time", timeWindowMap)
+        assertNotNull(parsedTimeWindow)
+        assertEquals(CampusItem.AVAILABILITY_MODE_TIME_WINDOW, parsedTimeWindow?.availabilityMode)
+        assertEquals(1_796_180_000_000L, parsedTimeWindow?.availableFromMillis)
+        assertEquals(1_796_198_000_000L, parsedTimeWindow?.availableUntilMillis)
+        assertFalse(parsedTimeWindow?.isAvailable == true)
+    }
+
+    @Test
+    fun availabilityFields_legacyDocumentWithoutNewFieldsDefaultsToManualAndNullBounds() {
+        val legacyData = hashMapOf<String, Any>(
+            "title" to "Old Textbook",
+            "isAvailable" to true
+        )
+
+        val parsed = ItemRepository.mapToCampusItem("legacy_avail_doc", legacyData)
+        assertNotNull(parsed)
+        assertEquals(CampusItem.AVAILABILITY_MODE_MANUAL, parsed?.availabilityMode)
+        assertNull(parsed?.availableFromMillis)
+        assertNull(parsed?.availableUntilMillis)
+        assertTrue(parsed?.isAvailable == true)
+    }
+
+    @Test
+    fun availabilityFields_unknownModeAndMalformedBoundsFailSafely() {
+        val badData = hashMapOf<String, Any>(
+            "title" to "Strange Item",
+            "availabilityMode" to "WEEKLY_MAGIC",
+            "availableFromMillis" to "not_a_number",
+            "availableUntilMillis" to -500L
+        )
+        val parsedUnknown = ItemRepository.mapToCampusItem("bad_avail_1", badData)
+        assertNotNull(parsedUnknown)
+        assertEquals(CampusItem.AVAILABILITY_MODE_MANUAL, parsedUnknown?.availabilityMode)
+        assertNull(parsedUnknown?.availableFromMillis)
+        assertNull(parsedUnknown?.availableUntilMillis)
+
+        val badDateBounds = hashMapOf<String, Any>(
+            "title" to "Malformed Bounds Item",
+            "availabilityMode" to "  date_range ",
+            "availableFromMillis" to Double.NaN,
+            "availableUntilMillis" to 0L
+        )
+        val parsedMalformed = ItemRepository.mapToCampusItem("bad_avail_2", badDateBounds)
+        assertNotNull(parsedMalformed)
+        assertEquals(CampusItem.AVAILABILITY_MODE_DATE_RANGE, parsedMalformed?.availabilityMode)
+        assertNull(parsedMalformed?.availableFromMillis)
+        assertNull(parsedMalformed?.availableUntilMillis)
+    }
 }

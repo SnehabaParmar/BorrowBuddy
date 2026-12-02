@@ -52,15 +52,17 @@
                 android:src="@drawable/item_clicker"
                 app:shapeAppearanceOverlay="@style/ShapeAppearance.Material3.Corner.Medium" />
 
-            <!-- Pill Badge Top-Start: Availability Status (Available / Lent Out) -->
+            <!-- Pill Badge Bottom-Start: Owner Availability Status -->
             <TextView
                 android:id="@+id/tvAvailabilityBadge"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:layout_gravity="top|start"
+                android:layout_gravity="bottom|start"
                 android:layout_margin="7dp"
                 android:background="@drawable/bg_badge_free"
+                android:ellipsize="end"
                 android:fontFamily="sans-serif-bold"
+                android:maxLines="1"
                 android:paddingStart="8dp"
                 android:paddingTop="3dp"
                 android:paddingEnd="8dp"
@@ -183,6 +185,27 @@
                 android:textSize="11sp"
                 tools:text="★ 5.0" />
         </LinearLayout>
+
+        <com.google.android.material.button.MaterialButton
+            android:id="@+id/btnToggleAvailability"
+            style="@style/Widget.Material3.Button.OutlinedButton"
+            android:layout_width="match_parent"
+            android:layout_height="34dp"
+            android:layout_marginTop="8dp"
+            android:fontFamily="sans-serif-bold"
+            android:insetTop="0dp"
+            android:insetBottom="0dp"
+            android:paddingStart="8dp"
+            android:paddingEnd="8dp"
+            android:text="Pause Listing"
+            android:textAllCaps="false"
+            android:textColor="@color/brand_navy"
+            android:textSize="11sp"
+            android:visibility="gone"
+            app:cornerRadius="10dp"
+            app:strokeColor="@color/btn_secondary_border"
+            app:strokeWidth="1dp"
+            tools:visibility="visible" />
 
     </LinearLayout>
 

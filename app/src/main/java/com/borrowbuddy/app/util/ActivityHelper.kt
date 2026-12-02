@@ -5,10 +5,21 @@ import com.borrowbuddy.app.model.ExchangeItem
 import com.borrowbuddy.app.model.ExchangeStatus
 import com.borrowbuddy.app.model.ExchangeType
 import java.text.SimpleDateFormat
+import java.time.ZoneId
 import java.util.Calendar
 import java.util.Locale
 
 object ActivityHelper {
+
+    private const val DATE_UNAVAILABLE_LABEL = "Date unavailable"
+
+    private val HANDOVER_ACTIVITY_STATUSES = setOf(
+        ExchangeStatus.BORROWED,
+        ExchangeStatus.OVERDUE,
+        ExchangeStatus.RETURN_PENDING,
+        ExchangeStatus.RETURNED,
+        ExchangeStatus.COMPLETED
+    )
 
     private val timeFormat = ThreadLocal.withInitial {
         SimpleDateFormat("h:mm a", Locale.US)
@@ -16,6 +27,47 @@ object ActivityHelper {
 
     private val dateFormat = ThreadLocal.withInitial {
         SimpleDateFormat("dd MMM yyyy", Locale.US)
+    }
+
+    private fun isPlaceholderJustNow(raw: String?): Boolean {
+        return raw?.trim().equals("Just now", ignoreCase = true)
+    }
+
+    private fun resolveNumericActivityTimestampMillis(exchange: ExchangeItem): Long? {
+        return when (exchange.status) {
+            ExchangeStatus.AWAITING_RESPONSE -> {
+                exchange.createdAtMillis?.takeIf { it > 0L }
+                    ?: exchange.updatedAtMillis?.takeIf { it > 0L }
+            }
+            else -> {
+                exchange.updatedAtMillis?.takeIf { it > 0L }
+                    ?: exchange.createdAtMillis?.takeIf { it > 0L }
+            }
+        }
+    }
+
+    private fun resolveLegacyDateString(exchange: ExchangeItem): String {
+        if (exchange.status in HANDOVER_ACTIVITY_STATUSES &&
+            exchange.handoverDate.isNotBlank() &&
+            !isPlaceholderJustNow(exchange.handoverDate)
+        ) {
+            return exchange.handoverDate
+        }
+        if (exchange.requestDate.isNotBlank() && !isPlaceholderJustNow(exchange.requestDate)) {
+            return exchange.requestDate
+        }
+        return ""
+    }
+
+    /**
+     * Resolves the chronological epoch-millisecond timestamp for [exchange] in My Activities.
+     * Prefers numeric `createdAtMillis` / `updatedAtMillis`, falling back to legacy date strings
+     * only when numeric timestamps are unavailable. Never treats `"Just now"` as a real timestamp.
+     */
+    fun getActivityTimestampMillis(exchange: ExchangeItem): Long {
+        resolveNumericActivityTimestampMillis(exchange)?.let { return it }
+        val legacyDate = resolveLegacyDateString(exchange)
+        return if (legacyDate.isNotEmpty()) parseActivityTimestamp(legacyDate) else 0L
     }
 
     fun getActivityDescription(exchange: ExchangeItem): String {
@@ -47,22 +99,31 @@ object ActivityHelper {
         }
     }
 
-    fun getActivityDate(exchange: ExchangeItem): String {
-        return when {
-            exchange.handoverDate.isNotBlank() && exchange.status in listOf(
-                ExchangeStatus.BORROWED,
-                ExchangeStatus.COMPLETED,
-                ExchangeStatus.RETURNED,
-                ExchangeStatus.RETURN_PENDING
-            ) -> exchange.handoverDate
-            exchange.requestDate.isNotBlank() -> exchange.requestDate
-            else -> ""
+    @JvmOverloads
+    fun getActivityDate(
+        exchange: ExchangeItem,
+        nowMillis: Long = System.currentTimeMillis(),
+        zoneId: ZoneId = ZoneId.systemDefault(),
+        locale: Locale = Locale.US
+    ): String {
+        val numericTs = resolveNumericActivityTimestampMillis(exchange)
+        if (numericTs != null) {
+            val formatted = TimeManagementHelper.formatContextualDateTime(
+                timestampMillis = numericTs,
+                nowMillis = nowMillis,
+                zoneId = zoneId,
+                locale = locale
+            )
+            if (formatted.isNotEmpty()) {
+                return formatted
+            }
         }
+        return resolveLegacyDateString(exchange).ifBlank { DATE_UNAVAILABLE_LABEL }
     }
 
     fun parseActivityTimestamp(dateStr: String): Long {
         val trimmed = dateStr.trim()
-        if (trimmed.isEmpty()) return 0L
+        if (trimmed.isEmpty() || isPlaceholderJustNow(trimmed)) return 0L
         val now = Calendar.getInstance()
 
         // 1. "Today..."

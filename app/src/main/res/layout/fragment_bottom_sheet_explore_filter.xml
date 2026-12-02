@@ -224,7 +224,7 @@
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:fontFamily="sans-serif-medium"
-                    android:text="Main Library &amp; Reading Hall"
+                    android:text="Central Library"
                     android:textColor="@color/brand_navy"
                     android:textSize="12.5sp" />
 
@@ -233,7 +233,7 @@
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:fontFamily="sans-serif-medium"
-                    android:text="IMBA Department Block"
+                    android:text="KS School &amp; BK School (Management)"
                     android:textColor="@color/brand_navy"
                     android:textSize="12.5sp" />
 
@@ -242,7 +242,7 @@
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:fontFamily="sans-serif-medium"
-                    android:text="IMSc.IT Lab &amp; Science Block"
+                    android:text="NRS Lab &amp; Rollwala Computer Centre"
                     android:textColor="@color/brand_navy"
                     android:textSize="12.5sp" />
 
@@ -251,7 +251,7 @@
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:fontFamily="sans-serif-medium"
-                    android:text="Campus Canteen &amp; Clock Tower"
+                    android:text="University Canteen &amp; Clock Building"
                     android:textColor="@color/brand_navy"
                     android:textSize="12.5sp" />
             </RadioGroup>

@@ -95,7 +95,7 @@ class ActivityHistoryActivity : AppCompatActivity() {
 
         // Sort newest activities first
         val sortedActivities = allExchanges.sortedByDescending {
-            ActivityHelper.parseActivityTimestamp(ActivityHelper.getActivityDate(it))
+            ActivityHelper.getActivityTimestampMillis(it)
         }
 
         val inflater = LayoutInflater.from(this)

@@ -9,12 +9,15 @@ import androidx.recyclerview.widget.RecyclerView
 import com.borrowbuddy.app.R
 import com.borrowbuddy.app.databinding.ItemCampusCardBinding
 import com.borrowbuddy.app.model.CampusItem
+import com.borrowbuddy.app.util.CampusLocationResolver
 import com.borrowbuddy.app.util.ItemPhotoHelper
 
 class CampusItemAdapter(
     private var items: List<CampusItem>,
     private val onItemClick: (CampusItem) -> Unit
 ) : RecyclerView.Adapter<CampusItemAdapter.ItemViewHolder>() {
+
+    private val distanceLabelStore = TransientDistanceLabelStore()
 
     inner class ItemViewHolder(val binding: ItemCampusCardBinding) :
         RecyclerView.ViewHolder(binding.root)
@@ -34,7 +37,7 @@ class CampusItemAdapter(
 
         with(holder.binding) {
             tvItemTitle.text = item.title
-            tvItemSpot.text = item.pickupSpot
+            tvItemSpot.text = distanceLabelStore.formatSpotForItem(item)
             
             // First name only for clean footer row (e.g. "Priya" from "Priya Patel")
             val firstName = item.ownerName.split(" ").firstOrNull() ?: item.ownerName
@@ -120,6 +123,76 @@ class CampusItemAdapter(
 
     fun updateList(newItems: List<CampusItem>) {
         items = newItems
+        distanceLabelStore.retainActiveItems(newItems)
         notifyDataSetChanged()
+    }
+
+    /**
+     * Replaces the transient per-item distance labels displayed on cards without modifying
+     * any [CampusItem]. Only valid labels belonging to items currently in the adapter are kept.
+     */
+    fun updateDistanceLabels(newLabels: Map<String, String?>) {
+        distanceLabelStore.updateLabels(newLabels, items)
+        notifyDataSetChanged()
+    }
+
+    internal fun formatPickupSpotForDisplay(item: CampusItem): String {
+        return distanceLabelStore.formatSpotForItem(item)
+    }
+
+    internal fun getDistanceLabelsSnapshot(): Map<String, String> {
+        return distanceLabelStore.snapshot()
+    }
+}
+
+/**
+ * In-memory transient store for per-item distance labels shared by item card adapters.
+ */
+internal class TransientDistanceLabelStore {
+
+    private val labelsByItemId = mutableMapOf<String, String>()
+
+    fun updateLabels(newLabels: Map<String, String?>, activeItems: List<CampusItem>) {
+        val activeIds = activeItems.asSequence()
+            .map { it.id }
+            .filter { it.isNotBlank() }
+            .toSet()
+
+        labelsByItemId.clear()
+        newLabels.forEach { (itemId, rawLabel) ->
+            if (itemId in activeIds) {
+                sanitizeDistanceLabel(rawLabel)?.let { cleanLabel ->
+                    labelsByItemId[itemId] = cleanLabel
+                }
+            }
+        }
+    }
+
+    fun retainActiveItems(activeItems: List<CampusItem>) {
+        val activeIds = activeItems.asSequence()
+            .map { it.id }
+            .filter { it.isNotBlank() }
+            .toSet()
+        labelsByItemId.keys.retainAll(activeIds)
+    }
+
+    fun formatSpotForItem(item: CampusItem): String {
+        val cleanBase = CampusLocationResolver.sanitizePickupSpotForDisplay(item.pickupSpot)
+        val validLabel = if (item.id.isNotBlank()) labelsByItemId[item.id] else null
+        if (validLabel == null) {
+            return cleanBase
+        }
+        return if (cleanBase.isEmpty()) validLabel else "$cleanBase • $validLabel"
+    }
+
+    fun snapshot(): Map<String, String> = labelsByItemId.toMap()
+
+    companion object {
+        private val VALID_DISTANCE_LABEL_REGEX = Regex("""^\d+(?:\.\d+)?\s*(?:m|km)$""")
+
+        internal fun sanitizeDistanceLabel(rawLabel: String?): String? {
+            val trimmed = rawLabel?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+            return if (VALID_DISTANCE_LABEL_REGEX.matches(trimmed)) trimmed else null
+        }
     }
 }

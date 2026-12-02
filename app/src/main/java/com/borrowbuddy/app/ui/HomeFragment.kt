@@ -2,12 +2,12 @@ package com.borrowbuddy.app.ui
 
 import android.Manifest
 import android.annotation.SuppressLint
-import android.content.Context
-import android.content.pm.PackageManager
-import android.location.LocationManager
+import android.content.Intent
+import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.provider.Settings
 import android.text.Editable
 import android.text.TextWatcher
 import android.view.LayoutInflater
@@ -18,6 +18,7 @@ import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
 import androidx.fragment.app.Fragment
+import androidx.lifecycle.lifecycleScope
 import androidx.recyclerview.widget.GridLayoutManager
 import com.borrowbuddy.app.MainActivity
 import com.borrowbuddy.app.R
@@ -25,13 +26,19 @@ import com.borrowbuddy.app.adapter.CampusItemAdapter
 import com.borrowbuddy.app.databinding.FragmentHomeBinding
 import com.borrowbuddy.app.model.CampusItem
 import com.borrowbuddy.app.model.CampusRequestRepository
+import com.borrowbuddy.app.model.ExchangeRepository
 import com.borrowbuddy.app.model.GlanceRequest
 import com.borrowbuddy.app.model.ItemRepository
 import com.borrowbuddy.app.model.NotificationRepository
 import com.borrowbuddy.app.util.CampusLocationHelper
+import com.borrowbuddy.app.util.CampusLocationResolver
+import com.borrowbuddy.app.util.DeviceLocationManager
+import com.borrowbuddy.app.util.DeviceLocationResult
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.ListenerRegistration
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
 
 class HomeFragment : Fragment() {
 
@@ -42,11 +49,20 @@ class HomeFragment : Fragment() {
     private val firestore by lazy { FirebaseFirestore.getInstance() }
 
     private lateinit var itemAdapter: CampusItemAdapter
+    private val cachedFeedItems = mutableListOf<CampusItem>()
     private val allItems = mutableListOf<CampusItem>()
     private val displayedItems = mutableListOf<CampusItem>()
 
     private var feedRegistration: ListenerRegistration? = null
     private var requestRegistration: ListenerRegistration? = null
+    private val exchangeListener: () -> Unit = {
+        activity?.runOnUiThread {
+            if (_binding != null && isAdded) {
+                refreshAvailableItemsFromCache()
+                applyFilters(forceAdapterRefresh = false)
+            }
+        }
+    }
     private val notificationListener: () -> Unit = {
         activity?.runOnUiThread {
             updateNotificationBadge()
@@ -56,9 +72,13 @@ class HomeFragment : Fragment() {
     private var feedError: Exception? = null
     private var lastToastErrorMessage: String? = null
 
-    // User GPS location for walk distance calculation (80m/min)
-    private var userLatitude: Double? = 23.0368
-    private var userLongitude: Double? = 72.5452
+    // Transient in-memory foreground device coordinates (never stored persistently)
+    private var deviceLatitude: Double? = null
+    private var deviceLongitude: Double? = null
+    private var latestLocationResult: DeviceLocationResult? = null
+    private var lastDisplayedDistanceLabels: Map<String, String> = emptyMap()
+    private var locationFetchJob: Job? = null
+    private var isPermissionPermanentlyDenied: Boolean = false
 
     // Live Glance banner requests from Firestore campus_requests (5-second rotation)
     private val glanceRequests = mutableListOf<GlanceRequest>()
@@ -68,12 +88,20 @@ class HomeFragment : Fragment() {
     private val glanceRunnable = object : Runnable {
         override fun run() {
             if (_binding != null) {
-                val activeRequests = glanceRequests.filter { it.state.equals("ACTIVE", ignoreCase = true) }
-                if (activeRequests.size > 1) {
-                    currentGlanceIndex = (currentGlanceIndex + 1) % activeRequests.size
-                    updateGlanceCard(activeRequests[currentGlanceIndex], currentGlanceIndex)
-                    glanceHandler.postDelayed(this, 5000)
+                val activeRequests = pruneExpiredGlanceRequests()
+                if (activeRequests.isEmpty()) {
+                    currentGlanceIndex = 0
+                    binding.cardGlance.visibility = View.GONE
+                    return
                 }
+                if (activeRequests.size == 1) {
+                    currentGlanceIndex = 0
+                    updateGlanceCard(activeRequests[0], 0)
+                    return
+                }
+                currentGlanceIndex = (currentGlanceIndex + 1) % activeRequests.size
+                updateGlanceCard(activeRequests[currentGlanceIndex], currentGlanceIndex)
+                glanceHandler.postDelayed(this, 5000)
             }
         }
     }
@@ -82,13 +110,23 @@ class HomeFragment : Fragment() {
     private var filterCriteria = FilterCriteria(price = "ALL", department = "ALL", zone = "ALL")
     private var selectedFilterChip: String = "ALL" // ALL, FREE, PAID, IMBA, IMSC
 
-    // Permission launcher for foreground location
+    // Permission launcher for foreground location (invoked only by user action on banner)
     private val locationPermissionLauncher =
         registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { permissions ->
+            val ctx = context
             val fineGranted = permissions[Manifest.permission.ACCESS_FINE_LOCATION] ?: false
             val coarseGranted = permissions[Manifest.permission.ACCESS_COARSE_LOCATION] ?: false
-            if (fineGranted || coarseGranted) {
-                fetchUserLocation()
+            val granted = fineGranted || coarseGranted ||
+                (ctx != null && DeviceLocationManager.hasLocationPermission(ctx))
+
+            if (granted) {
+                isPermissionPermanentlyDenied = false
+                refreshDeviceLocation()
+            } else {
+                clearTransientLocationState(DeviceLocationResult.PermissionRequired)
+                isPermissionPermanentlyDenied = !shouldShowAnyLocationRationale()
+                updateLocationStatusBanner()
+                applyFilters(forceAdapterRefresh = false)
             }
         }
 
@@ -139,44 +177,101 @@ class HomeFragment : Fragment() {
         }
     }
 
+    companion object {
+        internal fun buildGlanceTimingText(
+            request: GlanceRequest,
+            nowMillis: Long = System.currentTimeMillis()
+        ): String? {
+            val neededByPart = request.neededBy.trim().takeIf { it.isNotEmpty() }?.let { "Needed by $it" }
+            val expiresPart = CampusRequestRepository.formatRemainingValidity(request, nowMillis)
+            val parts = listOfNotNull(neededByPart, expiresPart)
+            return parts.takeIf { it.isNotEmpty() }?.joinToString(" • ")
+        }
+    }
+
+    private fun pruneExpiredGlanceRequests(nowMillis: Long = System.currentTimeMillis()): List<GlanceRequest> {
+        val active = CampusRequestRepository.normalizeActiveRequests(glanceRequests, nowMillis)
+            .filter { it.id !in fulfilledRequestIds }
+        if (active != glanceRequests) {
+            glanceRequests.clear()
+            glanceRequests.addAll(active)
+        }
+        return active
+    }
+
+    private fun refreshVisibleGlanceRequests(nowMillis: Long = System.currentTimeMillis()) {
+        if (_binding == null) return
+        glanceHandler.removeCallbacks(glanceRunnable)
+        val activeRequests = pruneExpiredGlanceRequests(nowMillis)
+        if (activeRequests.isEmpty()) {
+            currentGlanceIndex = 0
+            binding.cardGlance.visibility = View.GONE
+            return
+        }
+        currentGlanceIndex %= activeRequests.size
+        updateGlanceCard(activeRequests[currentGlanceIndex], currentGlanceIndex)
+        if (activeRequests.size > 1) {
+            glanceHandler.postDelayed(glanceRunnable, 5000)
+        }
+    }
+
     @SuppressLint("ClickableViewAccessibility")
     private fun setupGlanceCard() {
-        val activeRequests = glanceRequests.filter { it.state.equals("ACTIVE", ignoreCase = true) }
-        if (activeRequests.isNotEmpty()) {
-            updateGlanceCard(activeRequests[0], 0)
-            if (activeRequests.size > 1) {
-                glanceHandler.removeCallbacks(glanceRunnable)
-                glanceHandler.postDelayed(glanceRunnable, 5000)
-            }
-        } else {
-            binding.cardGlance.visibility = View.GONE
-        }
+        refreshVisibleGlanceRequests()
 
         binding.btnGlanceHelp.setOnClickListener {
-            val currentActive = glanceRequests.filter { it.state.equals("ACTIVE", ignoreCase = true) }
-            if (currentActive.isNotEmpty()) {
-                val req = currentActive[currentGlanceIndex % currentActive.size]
-                val helpSheet = HelpRequestBottomSheetFragment(req) { fulfilledReq ->
+            val now = System.currentTimeMillis()
+            val previousCandidate = glanceRequests.getOrNull(currentGlanceIndex)
+            val currentActive = pruneExpiredGlanceRequests(now)
+
+            if (previousCandidate != null && !CampusRequestRepository.isRequestActive(previousCandidate, now)) {
+                Toast.makeText(
+                    requireContext(),
+                    "This request has expired and is no longer active.",
+                    Toast.LENGTH_SHORT
+                ).show()
+                refreshVisibleGlanceRequests(now)
+                return@setOnClickListener
+            }
+
+            if (currentActive.isEmpty()) {
+                refreshVisibleGlanceRequests(now)
+                Toast.makeText(
+                    requireContext(),
+                    "This request has expired and is no longer active.",
+                    Toast.LENGTH_SHORT
+                ).show()
+                return@setOnClickListener
+            }
+
+            val req = currentActive[currentGlanceIndex % currentActive.size]
+            if (!CampusRequestRepository.isRequestActive(req, now)) {
+                refreshVisibleGlanceRequests(now)
+                Toast.makeText(
+                    requireContext(),
+                    "This request has expired and is no longer active.",
+                    Toast.LENGTH_SHORT
+                ).show()
+                return@setOnClickListener
+            }
+
+            val helpSheet = HelpRequestBottomSheetFragment(
+                request = req,
+                onMarkFulfilled = { fulfilledReq ->
                     fulfilledRequestIds.add(fulfilledReq.id)
                     CampusRequestRepository.markRequestFulfilled(fulfilledReq)
                     val idx = glanceRequests.indexOfFirst { it.id == fulfilledReq.id }
                     if (idx != -1) {
                         glanceRequests[idx] = fulfilledReq
                     }
-                    val remaining = glanceRequests.filter { it.state.equals("ACTIVE", ignoreCase = true) }
-                    glanceHandler.removeCallbacks(glanceRunnable)
-                    if (remaining.isNotEmpty()) {
-                        currentGlanceIndex %= remaining.size
-                        updateGlanceCard(remaining[currentGlanceIndex], currentGlanceIndex)
-                        if (remaining.size > 1) {
-                            glanceHandler.postDelayed(glanceRunnable, 5000)
-                        }
-                    } else {
-                        binding.cardGlance.visibility = View.GONE
-                    }
+                    refreshVisibleGlanceRequests()
+                },
+                onRequestExpired = { expiredReq ->
+                    glanceRequests.removeAll { it.id == expiredReq.id }
+                    refreshVisibleGlanceRequests()
                 }
-                helpSheet.show(childFragmentManager, "HelpRequestSheet")
-            }
+            )
+            helpSheet.show(childFragmentManager, "HelpRequestSheet")
         }
 
         // Pause auto-rotation when touched/swiped, resume on release
@@ -186,7 +281,7 @@ class HomeFragment : Fragment() {
                     glanceHandler.removeCallbacks(glanceRunnable)
                 }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                    val activeCount = glanceRequests.count { it.state.equals("ACTIVE", ignoreCase = true) }
+                    val activeCount = pruneExpiredGlanceRequests().size
                     if (activeCount > 1) {
                         glanceHandler.removeCallbacks(glanceRunnable)
                         glanceHandler.postDelayed(glanceRunnable, 5000)
@@ -198,7 +293,8 @@ class HomeFragment : Fragment() {
     }
 
     private fun updateGlanceCard(req: GlanceRequest, index: Int) {
-        val activeRequests = glanceRequests.filter { it.state == "ACTIVE" }
+        val now = System.currentTimeMillis()
+        val activeRequests = pruneExpiredGlanceRequests(now)
         if (activeRequests.isEmpty()) {
             binding.cardGlance.visibility = View.GONE
             return
@@ -223,10 +319,11 @@ class HomeFragment : Fragment() {
         binding.tvGlanceAvatar.setOnClickListener(openRequesterProfile)
         binding.tvGlanceLocation.setOnClickListener(openRequesterProfile)
 
-        // Needed By Information (Contextual)
-        if (req.neededBy.isNotBlank()) {
+        // Needed By & Remaining Validity Information (Contextual)
+        val timingText = buildGlanceTimingText(req, now)
+        if (timingText != null) {
             binding.tvGlanceNeededBy.visibility = View.VISIBLE
-            binding.tvGlanceNeededBy.text = "Needed by ${req.neededBy}"
+            binding.tvGlanceNeededBy.text = timingText
         } else {
             binding.tvGlanceNeededBy.visibility = View.GONE
         }
@@ -267,8 +364,13 @@ class HomeFragment : Fragment() {
     }
 
     private fun applyRemoteCampusRequests(remoteRequests: List<GlanceRequest>) {
-        val visibleRequests = remoteRequests.filter { it.id !in fulfilledRequestIds }
-        if (visibleRequests == glanceRequests) return
+        val now = System.currentTimeMillis()
+        val visibleRequests = CampusRequestRepository.normalizeActiveRequests(remoteRequests, now)
+            .filter { it.id !in fulfilledRequestIds }
+        if (visibleRequests == glanceRequests) {
+            refreshVisibleGlanceRequests(now)
+            return
+        }
 
         val previousIds = glanceRequests.mapTo(mutableSetOf()) { it.id }
         val currentRequestId = glanceRequests.getOrNull(currentGlanceIndex)?.id
@@ -297,11 +399,14 @@ class HomeFragment : Fragment() {
     }
 
     fun addCampusRequest(request: GlanceRequest) {
-        if (request.id.isBlank() || request.item.isBlank() || !request.state.equals("ACTIVE", ignoreCase = true)) {
+        val now = System.currentTimeMillis()
+        if (!CampusRequestRepository.isRequestActive(request, now)) {
+            refreshVisibleGlanceRequests(now)
             return
         }
         fulfilledRequestIds.remove(request.id)
-        val merged = CampusRequestRepository.upsertActiveRequest(glanceRequests, request)
+        val merged = CampusRequestRepository.upsertActiveRequest(glanceRequests, request, now)
+            .filter { it.id !in fulfilledRequestIds }
         glanceRequests.clear()
         glanceRequests.addAll(merged)
 
@@ -501,46 +606,151 @@ class HomeFragment : Fragment() {
     }
 
     private fun setupLocation() {
-        val finePerm = ContextCompat.checkSelfPermission(requireContext(), Manifest.permission.ACCESS_FINE_LOCATION)
-        val coarsePerm = ContextCompat.checkSelfPermission(requireContext(), Manifest.permission.ACCESS_COARSE_LOCATION)
-        if (finePerm == PackageManager.PERMISSION_GRANTED || coarsePerm == PackageManager.PERMISSION_GRANTED) {
-            fetchUserLocation()
+        binding.btnLocationStatusAction.setOnClickListener {
+            handleLocationBannerAction()
+        }
+
+        val ctx = context ?: return
+        if (DeviceLocationManager.hasLocationPermission(ctx)) {
+            isPermissionPermanentlyDenied = false
+            refreshDeviceLocation()
         } else {
-            locationPermissionLauncher.launch(
-                arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION)
-            )
+            clearTransientLocationState(DeviceLocationResult.PermissionRequired)
+            updateLocationStatusBanner()
         }
     }
 
-    @SuppressLint("MissingPermission")
-    private fun fetchUserLocation() {
-        try {
-            val locationManager = requireContext().getSystemService(Context.LOCATION_SERVICE) as? LocationManager
-            val location = locationManager?.getLastKnownLocation(LocationManager.GPS_PROVIDER)
-                ?: locationManager?.getLastKnownLocation(LocationManager.NETWORK_PROVIDER)
-            if (location != null) {
-                val latChanged = userLatitude != location.latitude || userLongitude != location.longitude
-                userLatitude = location.latitude
-                userLongitude = location.longitude
-                if (latChanged && allItems.isNotEmpty()) {
-                    recalculateProximity()
+    private fun refreshDeviceLocation() {
+        val ctx = context ?: return
+        if (_binding == null || !isAdded) return
+        if (locationFetchJob?.isActive == true) return
+
+        if (!DeviceLocationManager.hasLocationPermission(ctx)) {
+            clearTransientLocationState(DeviceLocationResult.PermissionRequired)
+            updateLocationStatusBanner()
+            applyFilters(forceAdapterRefresh = false)
+            return
+        }
+
+        locationFetchJob = viewLifecycleOwner.lifecycleScope.launch {
+            val result = DeviceLocationManager.getCurrentLocation(ctx)
+            if (_binding == null || !isAdded) return@launch
+
+            when (result) {
+                is DeviceLocationResult.Success -> {
+                    if (CampusLocationHelper.isValidCoordinates(result.latitude, result.longitude)) {
+                        deviceLatitude = result.latitude
+                        deviceLongitude = result.longitude
+                        latestLocationResult = result
+                        isPermissionPermanentlyDenied = false
+                    } else {
+                        clearTransientLocationState(
+                            DeviceLocationResult.Unavailable("Received invalid device coordinates")
+                        )
+                    }
+                }
+                is DeviceLocationResult.PermissionRequired -> {
+                    clearTransientLocationState(result)
+                }
+                is DeviceLocationResult.LocationServicesDisabled -> {
+                    clearTransientLocationState(result)
+                }
+                is DeviceLocationResult.Unavailable -> {
+                    clearTransientLocationState(result)
                 }
             }
-        } catch (_: Exception) {}
+
+            updateLocationStatusBanner()
+            applyFilters(forceAdapterRefresh = false)
+        }
     }
 
-    private fun recalculateProximity() {
-        val updatedList = allItems.map { item ->
-            val zoneName = item.pickupSpot.split("•").first().trim()
-            val formatted = CampusLocationHelper.formatZoneWithWalkTime(userLatitude, userLongitude, zoneName)
-            item.copy(pickupSpot = formatted)
+    private fun clearTransientLocationState(result: DeviceLocationResult) {
+        deviceLatitude = null
+        deviceLongitude = null
+        latestLocationResult = result
+    }
+
+    private fun shouldShowAnyLocationRationale(): Boolean {
+        return shouldShowRequestPermissionRationale(Manifest.permission.ACCESS_FINE_LOCATION) ||
+            shouldShowRequestPermissionRationale(Manifest.permission.ACCESS_COARSE_LOCATION)
+    }
+
+    private fun handleLocationBannerAction() {
+        val ctx = context ?: return
+        when (latestLocationResult) {
+            is DeviceLocationResult.LocationServicesDisabled -> openLocationServicesSettings(ctx)
+            is DeviceLocationResult.PermissionRequired, null -> {
+                if (DeviceLocationManager.hasLocationPermission(ctx)) {
+                    isPermissionPermanentlyDenied = false
+                    refreshDeviceLocation()
+                } else if (isPermissionPermanentlyDenied) {
+                    openAppDetailsSettings(ctx)
+                } else {
+                    locationPermissionLauncher.launch(
+                        arrayOf(
+                            Manifest.permission.ACCESS_FINE_LOCATION,
+                            Manifest.permission.ACCESS_COARSE_LOCATION
+                        )
+                    )
+                }
+            }
+            is DeviceLocationResult.Unavailable -> {
+                if (!DeviceLocationManager.hasLocationPermission(ctx)) {
+                    clearTransientLocationState(DeviceLocationResult.PermissionRequired)
+                    updateLocationStatusBanner()
+                } else {
+                    refreshDeviceLocation()
+                }
+            }
+            is DeviceLocationResult.Success -> Unit
         }
-        allItems.clear()
-        allItems.addAll(updatedList)
-        applyFilters()
+    }
+
+    private fun openLocationServicesSettings(ctx: android.content.Context) {
+        try {
+            startActivity(Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS))
+        } catch (_: Exception) {
+            Toast.makeText(ctx, "Unable to open location settings", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun openAppDetailsSettings(ctx: android.content.Context) {
+        try {
+            val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                data = Uri.fromParts("package", ctx.packageName, null)
+            }
+            startActivity(intent)
+        } catch (_: Exception) {
+            Toast.makeText(ctx, "Unable to open app settings", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun updateLocationStatusBanner() {
+        if (_binding == null) return
+        val hasValidDeviceCoords = CampusLocationHelper.isValidCoordinates(deviceLatitude, deviceLongitude)
+        binding.tvSectionTitle.text = if (hasValidDeviceCoords) {
+            "Available near you"
+        } else {
+            "Available on campus"
+        }
+
+        val bannerState = HomeLocationCoordinator.resolveLocationBannerState(
+            result = latestLocationResult,
+            hasValidCoordinates = hasValidDeviceCoords,
+            isPermanentlyDenied = isPermissionPermanentlyDenied
+        )
+        if (bannerState == null) {
+            binding.cardLocationStatus.visibility = View.GONE
+        } else {
+            binding.cardLocationStatus.visibility = View.VISIBLE
+            binding.tvLocationStatusMessage.text = bannerState.message
+            binding.btnLocationStatusAction.text = bannerState.actionLabel
+        }
     }
 
     private fun observeFirestoreItems() {
+        ExchangeRepository.registerListener(exchangeListener)
         feedRegistration?.remove()
         feedRegistration = ItemRepository.observeAllItems { state ->
             if (_binding == null || !isAdded) return@observeAllItems
@@ -548,19 +758,9 @@ class HomeFragment : Fragment() {
             isFeedLoading = state.isLoading
             feedError = state.error
 
-            val formattedItems = state.items
-                .filter { it.isAvailable }
-                .map { item ->
-                    val zoneName = item.pickupSpot.split("•").first().trim()
-                    val formattedSpot = CampusLocationHelper.formatZoneWithWalkTime(userLatitude, userLongitude, zoneName)
-                    if (formattedSpot == item.pickupSpot) item else item.copy(pickupSpot = formattedSpot)
-                }
-
-            val itemsChanged = formattedItems != allItems
-            if (itemsChanged) {
-                allItems.clear()
-                allItems.addAll(formattedItems)
-            }
+            cachedFeedItems.clear()
+            cachedFeedItems.addAll(state.items)
+            refreshAvailableItemsFromCache()
 
             if (state.error != null && allItems.isNotEmpty()) {
                 val msg = state.error.localizedMessage ?: "Failed to refresh listings"
@@ -572,60 +772,41 @@ class HomeFragment : Fragment() {
                 lastToastErrorMessage = null
             }
 
-            applyFilters(forceAdapterRefresh = itemsChanged)
+            applyFilters(forceAdapterRefresh = false)
+        }
+    }
+
+    private fun refreshAvailableItemsFromCache(nowMillis: Long = System.currentTimeMillis()) {
+        val availableItems = ItemRepository.filterBorrowableItems(cachedFeedItems, nowMillis = nowMillis)
+        if (availableItems != allItems) {
+            allItems.clear()
+            allItems.addAll(availableItems)
         }
     }
 
     private fun applyFilters(forceAdapterRefresh: Boolean = true) {
         if (_binding == null) return
-        val query = binding.etSearch.text?.toString()?.trim().orEmpty().lowercase()
+        val query = binding.etSearch.text?.toString().orEmpty()
 
-        val filtered = allItems.filter { item ->
-            val matchesQuery = query.isEmpty() ||
-                    item.title.lowercase().contains(query) ||
-                    item.description.lowercase().contains(query) ||
-                    item.pickupSpot.lowercase().contains(query) ||
-                    item.ownerName.lowercase().contains(query)
+        val displayState = HomeLocationCoordinator.computeDisplayState(
+            allItems = allItems,
+            query = query,
+            selectedCategory = selectedCategory,
+            filterCriteria = filterCriteria,
+            deviceLat = deviceLatitude,
+            deviceLon = deviceLongitude
+        )
 
-            val matchesCategory = selectedCategory == null ||
-                    item.category.equals(selectedCategory, ignoreCase = true)
+        val itemsDiffer = forceAdapterRefresh || displayState.displayedItems != displayedItems
+        val labelsDiffer = displayState.distanceLabels != lastDisplayedDistanceLabels
 
-            val matchesPrice = when (filterCriteria.price) {
-                "FREE" -> item.isFree
-                "PAID" -> !item.isFree
-                else -> true
-            }
-
-            val matchesDept = when (filterCriteria.department) {
-                "IMBA" -> item.department.equals("IMBA", ignoreCase = true)
-                "IMSC" -> item.department.contains("IMSc", ignoreCase = true)
-                else -> true
-            }
-
-            val matchesZone = when (filterCriteria.zone) {
-                "LIB" -> item.pickupSpot.contains("Library", ignoreCase = true)
-                "IMBA" -> item.pickupSpot.contains("IMBA", ignoreCase = true)
-                "LAB" -> item.pickupSpot.contains("Lab", ignoreCase = true)
-                "CANTEEN" -> item.pickupSpot.contains("Canteen", ignoreCase = true)
-                else -> true
-            }
-
-            // Proximity rule for Home screen "Available near you":
-            // Display ONLY items physically nearby (within 5 minutes walk), unless explicitly searched by text
-            val isNearbyItem = if (query.isNotEmpty()) true else {
-                CampusLocationHelper.isNearby(userLatitude, userLongitude, item.pickupSpot, maxMinutes = 5)
-            }
-
-            matchesQuery && matchesCategory && matchesPrice && matchesDept && matchesZone && isNearbyItem
-        }
-
-        // Proximity sort: closest items appear first (preserving createdAt order on equal distance)
-        val sorted = CampusLocationHelper.sortItemsByProximity(filtered, userLatitude, userLongitude)
-
-        if (forceAdapterRefresh || sorted != displayedItems) {
+        if (itemsDiffer) {
             displayedItems.clear()
-            displayedItems.addAll(sorted)
-            itemAdapter.notifyDataSetChanged()
+            displayedItems.addAll(displayState.displayedItems)
+        }
+        if (itemsDiffer || labelsDiffer) {
+            lastDisplayedDistanceLabels = displayState.distanceLabels
+            itemAdapter.updateDistanceLabels(displayState.distanceLabels)
         }
 
         when {
@@ -671,14 +852,16 @@ class HomeFragment : Fragment() {
     }
 
     fun addNewItem(item: CampusItem) {
-        if (item.id.isBlank() || !item.isAvailable) return
-        val formattedSpot = CampusLocationHelper.formatZoneWithWalkTime(userLatitude, userLongitude, item.pickupSpot)
-        val prepared = item.copy(pickupSpot = formattedSpot)
-        if (allItems.any { it.id == prepared.id }) return
-        allItems.add(0, prepared)
+        if (item.id.isBlank()) return
+        if (cachedFeedItems.none { it.id == item.id }) {
+            cachedFeedItems.add(0, item)
+        }
+        refreshAvailableItemsFromCache()
         if (_binding != null) {
-            applyFilters()
-            binding.rvCampusItems.scrollToPosition(0)
+            applyFilters(forceAdapterRefresh = false)
+            if (allItems.any { it.id == item.id }) {
+                binding.rvCampusItems.scrollToPosition(0)
+            }
         }
     }
 
@@ -692,22 +875,174 @@ class HomeFragment : Fragment() {
         if (_binding != null) {
             NotificationRepository.startListening()
             updateNotificationBadge()
-            val activeRequests = glanceRequests.filter { it.state.equals("ACTIVE", ignoreCase = true) }
-            if (activeRequests.size > 1) {
-                glanceHandler.removeCallbacks(glanceRunnable)
-                glanceHandler.postDelayed(glanceRunnable, 5000)
+            refreshAvailableItemsFromCache()
+            var refreshedFilters = false
+            val ctx = context
+            if (ctx != null) {
+                if (DeviceLocationManager.hasLocationPermission(ctx)) {
+                    isPermissionPermanentlyDenied = false
+                    if (latestLocationResult !is DeviceLocationResult.Success ||
+                        deviceLatitude == null ||
+                        deviceLongitude == null
+                    ) {
+                        refreshDeviceLocation()
+                    }
+                } else if (deviceLatitude != null ||
+                    deviceLongitude != null ||
+                    latestLocationResult !is DeviceLocationResult.PermissionRequired
+                ) {
+                    clearTransientLocationState(DeviceLocationResult.PermissionRequired)
+                    updateLocationStatusBanner()
+                    applyFilters(forceAdapterRefresh = false)
+                    refreshedFilters = true
+                }
             }
+            if (!refreshedFilters) {
+                applyFilters(forceAdapterRefresh = false)
+            }
+            refreshVisibleGlanceRequests()
         }
     }
 
     override fun onDestroyView() {
         super.onDestroyView()
+        locationFetchJob?.cancel()
+        locationFetchJob = null
         glanceHandler.removeCallbacks(glanceRunnable)
+        ExchangeRepository.unregisterListener(exchangeListener)
         NotificationRepository.unregisterListener(notificationListener)
         feedRegistration?.remove()
         feedRegistration = null
         requestRegistration?.remove()
         requestRegistration = null
         _binding = null
+    }
+}
+
+/**
+ * Pure Kotlin state coordinator for HomeFragment filtering, proximity ordering, distance label
+ * calculation, and non-intrusive location banner messages.
+ */
+internal object HomeLocationCoordinator {
+
+    data class HomeDisplayState(
+        val displayedItems: List<CampusItem>,
+        val distanceLabels: Map<String, String>
+    )
+
+    data class LocationBannerState(
+        val message: String,
+        val actionLabel: String
+    )
+
+    fun computeDisplayState(
+        allItems: List<CampusItem>,
+        query: String,
+        selectedCategory: String?,
+        filterCriteria: FilterCriteria,
+        deviceLat: Double?,
+        deviceLon: Double?,
+        nowMillis: Long = System.currentTimeMillis()
+    ): HomeDisplayState {
+        val normalizedQuery = query.trim().lowercase()
+        val borrowableItems = ItemRepository.filterBorrowableItems(allItems, nowMillis = nowMillis)
+
+        val filtered = borrowableItems.filter { item ->
+            val matchesQuery = normalizedQuery.isEmpty() ||
+                item.title.lowercase().contains(normalizedQuery) ||
+                item.description.lowercase().contains(normalizedQuery) ||
+                item.pickupSpot.lowercase().contains(normalizedQuery) ||
+                item.ownerName.lowercase().contains(normalizedQuery)
+
+            val matchesCategory = selectedCategory == null ||
+                item.category.equals(selectedCategory, ignoreCase = true)
+
+            val matchesPrice = when (filterCriteria.price) {
+                "FREE" -> item.isFree
+                "PAID" -> !item.isFree
+                else -> true
+            }
+
+            val matchesDept = when (filterCriteria.department) {
+                "IMBA" -> item.department.equals("IMBA", ignoreCase = true)
+                "IMSC" -> item.department.contains("IMSc", ignoreCase = true)
+                else -> true
+            }
+
+            val matchesZone = CampusLocationResolver.matchesZoneFilter(item, filterCriteria.zone)
+
+            matchesQuery && matchesCategory && matchesPrice && matchesDept && matchesZone
+        }
+
+        val hasValidDeviceLocation = CampusLocationHelper.isValidCoordinates(deviceLat, deviceLon)
+        val sorted = if (hasValidDeviceLocation) {
+            CampusLocationResolver.sortItemsByDistance(filtered, deviceLat, deviceLon)
+        } else {
+            filtered
+        }
+
+        val distanceLabels = if (hasValidDeviceLocation) {
+            buildMap {
+                sorted.forEach { item ->
+                    if (item.id.isNotBlank()) {
+                        val meters = CampusLocationResolver.calculateDistanceMeters(item, deviceLat, deviceLon)
+                        CampusLocationResolver.formatDistanceLabel(meters)?.let { label ->
+                            put(item.id, label)
+                        }
+                    }
+                }
+            }
+        } else {
+            emptyMap()
+        }
+
+        return HomeDisplayState(
+            displayedItems = sorted,
+            distanceLabels = distanceLabels
+        )
+    }
+
+    fun resolveLocationBannerState(
+        result: DeviceLocationResult?,
+        hasValidCoordinates: Boolean,
+        isPermanentlyDenied: Boolean
+    ): LocationBannerState? {
+        if (result is DeviceLocationResult.Success && hasValidCoordinates) {
+            return null
+        }
+
+        return when (result) {
+            is DeviceLocationResult.PermissionRequired, null -> {
+                if (isPermanentlyDenied) {
+                    LocationBannerState(
+                        message = "Location permission is disabled. Enable it in App Settings to view distances.",
+                        actionLabel = "Open Settings"
+                    )
+                } else {
+                    LocationBannerState(
+                        message = "Allow location access to view distances to campus pickup spots.",
+                        actionLabel = "Allow"
+                    )
+                }
+            }
+            is DeviceLocationResult.LocationServicesDisabled -> {
+                LocationBannerState(
+                    message = "Device location services are turned off. Turn them on to view distances.",
+                    actionLabel = "Location Settings"
+                )
+            }
+            is DeviceLocationResult.Unavailable -> {
+                LocationBannerState(
+                    message = "Current device location is unavailable right now.",
+                    actionLabel = "Retry"
+                )
+            }
+            is DeviceLocationResult.Success -> {
+                LocationBannerState(
+                    message = "Current device location is unavailable right now.",
+                    actionLabel = "Retry"
+                )
+            }
+        }
     }
 }

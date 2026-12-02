@@ -529,6 +529,19 @@
         android:paddingEnd="20dp"
         android:paddingBottom="16dp">
 
+        <TextView
+            android:id="@+id/tvAvailabilityNotice"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginBottom="8dp"
+            android:fontFamily="sans-serif-medium"
+            android:gravity="center"
+            android:textColor="@color/brand_red"
+            android:textSize="12.5sp"
+            android:visibility="gone"
+            tools:text="Available from 05 Dec, 9:00 AM"
+            tools:visibility="visible" />
+
         <com.google.android.material.button.MaterialButton
             android:id="@+id/btnRequestBorrow"
             android:layout_width="match_parent"
@@ -542,6 +555,24 @@
             android:textColor="@color/white"
             android:textSize="15sp"
             app:cornerRadius="14dp" />
+
+        <com.google.android.material.button.MaterialButton
+            android:id="@+id/btnOwnerToggleAvailability"
+            style="@style/Widget.Material3.Button.OutlinedButton"
+            android:layout_width="match_parent"
+            android:layout_height="52dp"
+            android:fontFamily="sans-serif-bold"
+            android:insetTop="0dp"
+            android:insetBottom="0dp"
+            android:text="Pause Listing"
+            android:textAllCaps="false"
+            android:textColor="@color/brand_navy"
+            android:textSize="15sp"
+            android:visibility="gone"
+            app:cornerRadius="14dp"
+            app:strokeColor="@color/btn_secondary_border"
+            app:strokeWidth="1.5dp"
+            tools:visibility="gone" />
     </LinearLayout>
 
 </LinearLayout>

@@ -3,6 +3,7 @@ package com.borrowbuddy.app
 import android.content.Intent
 import android.os.Bundle
 import android.view.View
+import android.widget.Toast
 import androidx.activity.enableEdgeToEdge
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.view.ViewCompat
@@ -11,17 +12,27 @@ import androidx.recyclerview.widget.GridLayoutManager
 import com.borrowbuddy.app.adapter.MyListingsAdapter
 import com.borrowbuddy.app.databinding.ActivityMyListingsBinding
 import com.borrowbuddy.app.model.CampusItem
+import com.borrowbuddy.app.model.ExchangeRepository
+import com.borrowbuddy.app.model.ItemRepository
 import com.borrowbuddy.app.model.StudentProfile
 import com.borrowbuddy.app.model.StudentProfileRepository
 import com.borrowbuddy.app.ui.ItemDetailBottomSheetFragment
+import com.google.firebase.auth.FirebaseAuth
 
 class MyListingsActivity : AppCompatActivity() {
 
     private lateinit var binding: ActivityMyListingsBinding
     private lateinit var listingsAdapter: MyListingsAdapter
     private val myItems = mutableListOf<CampusItem>()
+    private val updatingItemIds = mutableSetOf<String>()
 
     private val profileChangeListener: (StudentProfile) -> Unit = {
+        runOnUiThread {
+            refreshListings()
+        }
+    }
+
+    private val exchangeChangeListener: () -> Unit = {
         runOnUiThread {
             refreshListings()
         }
@@ -48,11 +59,13 @@ class MyListingsActivity : AppCompatActivity() {
     override fun onStart() {
         super.onStart()
         StudentProfileRepository.addProfileChangeListener(profileChangeListener)
+        ExchangeRepository.registerListener(exchangeChangeListener)
     }
 
     override fun onStop() {
         super.onStop()
         StudentProfileRepository.removeProfileChangeListener(profileChangeListener)
+        ExchangeRepository.unregisterListener(exchangeChangeListener)
     }
 
     override fun onResume() {
@@ -75,14 +88,57 @@ class MyListingsActivity : AppCompatActivity() {
     }
 
     private fun setupRecyclerView() {
-        listingsAdapter = MyListingsAdapter(myItems) { clickedItem ->
-            val detailSheet = ItemDetailBottomSheetFragment(clickedItem)
-            detailSheet.show(supportFragmentManager, "ItemDetailFromMyListings")
-        }
+        listingsAdapter = MyListingsAdapter(
+            items = myItems,
+            currentUidProvider = { resolveCurrentOwnerUid() },
+            onToggleAvailability = { item -> handleToggleAvailability(item) },
+            onItemClick = { clickedItem ->
+                val detailSheet = ItemDetailBottomSheetFragment(clickedItem)
+                detailSheet.show(supportFragmentManager, "ItemDetailFromMyListings")
+            }
+        )
 
         binding.rvMyListings.apply {
             layoutManager = GridLayoutManager(this@MyListingsActivity, 2)
             adapter = listingsAdapter
+        }
+    }
+
+    private fun resolveCurrentOwnerUid(): String {
+        val firebaseUid = try {
+            FirebaseAuth.getInstance().currentUser?.uid
+        } catch (_: Exception) {
+            null
+        }
+        return firebaseUid ?: StudentProfileRepository.getCurrentUserProfileFast().id
+    }
+
+    private fun handleToggleAvailability(item: CampusItem) {
+        if (item.id.isBlank() || updatingItemIds.contains(item.id)) return
+        val targetAvailable = !item.isAvailable
+        updatingItemIds.add(item.id)
+        listingsAdapter.setUpdatingItemIds(updatingItemIds)
+
+        ItemRepository.updateItemAvailability(
+            item = item,
+            isAvailable = targetAvailable,
+            actorUid = resolveCurrentOwnerUid()
+        ) { success, error ->
+            runOnUiThread {
+                updatingItemIds.remove(item.id)
+                listingsAdapter.setUpdatingItemIds(updatingItemIds)
+                if (success) {
+                    val statusMsg = if (targetAvailable) "Listing resumed" else "Listing paused"
+                    Toast.makeText(this, statusMsg, Toast.LENGTH_SHORT).show()
+                } else {
+                    Toast.makeText(
+                        this,
+                        error ?: "Unable to update listing availability",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+                refreshListings()
+            }
         }
     }
 

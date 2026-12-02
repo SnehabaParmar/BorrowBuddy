@@ -200,6 +200,18 @@
                 android:textSize="11.5sp"
                 tools:text="Handover Spot: Main Library Entrance" />
 
+            <TextView
+                android:id="@+id/tvPassAgreedDuration"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="2dp"
+                android:fontFamily="sans-serif-medium"
+                android:textColor="@color/brand_slate"
+                android:textSize="11sp"
+                android:visibility="gone"
+                tools:text="Agreed duration: Within 6 hours of pickup"
+                tools:visibility="visible" />
+
         </LinearLayout>
     </com.google.android.material.card.MaterialCardView>
 

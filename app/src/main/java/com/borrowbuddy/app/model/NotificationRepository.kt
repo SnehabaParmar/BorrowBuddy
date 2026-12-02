@@ -3,6 +3,7 @@ package com.borrowbuddy.app.model
 import android.content.Context
 import android.content.SharedPreferences
 import android.util.Log
+import com.borrowbuddy.app.ui.ExchangeTimePresenter
 import com.borrowbuddy.app.util.ActivityHelper
 import com.google.firebase.Timestamp
 import com.google.firebase.auth.FirebaseAuth
@@ -409,7 +410,13 @@ object NotificationRepository {
                 type = NotificationType.EXCHANGE_UPDATE
                 title = if (notifyBorrower) "Item Collected" else "Handover Confirmed"
                 description = if (notifyBorrower) {
-                    "You collected \"${exchange.title}\" from ${exchange.ownerName}. Due ${exchange.expectedReturnDate}"
+                    val timeInfo = ExchangeTimePresenter.buildDisplayInfo(exchange, timestampMillis)
+                    val dueDisplay = timeInfo.formattedDueDateTime ?: timeInfo.detailReturnValue
+                    if (dueDisplay == "Return time unavailable") {
+                        "You collected \"${exchange.title}\" from ${exchange.ownerName}."
+                    } else {
+                        "You collected \"${exchange.title}\" from ${exchange.ownerName}. Due $dueDisplay"
+                    }
                 } else {
                     "${exchange.borrowerName} confirmed collection of \"${exchange.title}\""
                 }
@@ -670,8 +677,8 @@ object NotificationRepository {
         val notifications = mutableListOf<NotificationItem>()
 
         for (exchange in allExchanges) {
-            val dateStr = ActivityHelper.getActivityDate(exchange).ifBlank { exchange.requestDate }
-            val timestamp = ActivityHelper.parseActivityTimestamp(dateStr)
+            val dateStr = ActivityHelper.getActivityDate(exchange)
+            val timestamp = ActivityHelper.getActivityTimestampMillis(exchange)
 
             when (exchange.type) {
                 ExchangeType.LEND -> {
@@ -701,7 +708,7 @@ object NotificationRepository {
                                     id = id,
                                     type = NotificationType.EXCHANGE_UPDATE,
                                     title = "Handover Scheduled",
-                                    description = "Meet ${exchange.borrowerName} at ${exchange.pickupSpot} to hand over \"${exchange.title}\"",
+                                    description = "Meet ${exchange.borrowerName} at ${com.borrowbuddy.app.util.CampusLocationResolver.sanitizePickupSpotForDisplay(exchange.pickupSpot)} to hand over \"${exchange.title}\"",
                                     dateDisplay = dateStr,
                                     timestamp = timestamp,
                                     category = exchange.category,

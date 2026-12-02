@@ -1,5 +1,6 @@
 package com.borrowbuddy.app.model
 
+import com.borrowbuddy.app.util.TimeManagementHelper
 import com.google.firebase.Timestamp
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.firestore.DocumentSnapshot
@@ -160,6 +161,8 @@ object CampusRequestRepository {
 
     internal fun parseTimestampMillis(rawValue: Any?): Long? {
         return when (rawValue) {
+            is Double -> rawValue.takeIf { it.isFinite() }?.toLong()
+            is Float -> rawValue.takeIf { it.isFinite() }?.toLong()
             is Number -> rawValue.toLong()
             is Timestamp -> rawValue.toDate().time
             is Date -> rawValue.time
@@ -224,24 +227,104 @@ object CampusRequestRepository {
     }
 
     /**
-     * Keeps only ACTIVE requests, deduplicates by ID, and orders newest-first by [GlanceRequest.createdAt].
+     * Calculates the epoch-millisecond expiration timestamp for [request] using
+     * [TimeManagementHelper.calculateExpirationTimestampMillis].
+     *
+     * Returns `null` when [GlanceRequest.createdAt] is invalid (`<= 0`), [GlanceRequest.expirationHours]
+     * is non-positive, or addition overflows `Long.MAX_VALUE`.
      */
-    fun normalizeActiveRequests(requests: List<GlanceRequest>): List<GlanceRequest> {
+    fun calculateExpirationTimestampMillis(request: GlanceRequest): Long? {
+        return TimeManagementHelper.calculateExpirationTimestampMillis(
+            createdAtMillis = request.createdAt,
+            expirationHours = request.expirationHours
+        )
+    }
+
+    /**
+     * Returns `true` when [request] has reached or passed its expiration timestamp at [nowMillis].
+     *
+     * Legacy or malformed requests with non-positive `createdAt` or `expirationHours` return `false`
+     * safely so records lacking valid timestamps do not unexpectedly disappear.
+     */
+    @JvmOverloads
+    fun isRequestExpired(
+        request: GlanceRequest,
+        nowMillis: Long = System.currentTimeMillis()
+    ): Boolean {
+        if (request.createdAt <= 0L || request.expirationHours <= 0 || nowMillis < 0L) {
+            return false
+        }
+        return TimeManagementHelper.isExpired(
+            createdAtMillis = request.createdAt,
+            expirationHours = request.expirationHours,
+            nowMillis = nowMillis
+        )
+    }
+
+    /**
+     * Returns `true` when [request] has valid ID/item fields, `ACTIVE` state, and has not expired
+     * at [nowMillis].
+     */
+    @JvmOverloads
+    fun isRequestActive(
+        request: GlanceRequest,
+        nowMillis: Long = System.currentTimeMillis()
+    ): Boolean {
+        return request.id.isNotBlank() &&
+            request.item.isNotBlank() &&
+            request.state.equals(STATE_ACTIVE, ignoreCase = true) &&
+            !isRequestExpired(request, nowMillis)
+    }
+
+    /**
+     * Returns a compact remaining-validity label such as `"Expires in 5h"` or `"Expires in 30m"`
+     * when [request] is active and unexpired with valid timestamps, or `null` when missing
+     * timestamps, inactive, or already expired (never returning negative countdowns).
+     */
+    @JvmOverloads
+    fun formatRemainingValidity(
+        request: GlanceRequest,
+        nowMillis: Long = System.currentTimeMillis()
+    ): String? {
+        if (!request.state.equals(STATE_ACTIVE, ignoreCase = true)) return null
+        val expiresAtMillis = calculateExpirationTimestampMillis(request) ?: return null
+        if (nowMillis < 0L || TimeManagementHelper.hasDeadlinePassed(expiresAtMillis, nowMillis)) {
+            return null
+        }
+        return TimeManagementHelper.formatExpiresInStatus(expiresAtMillis, nowMillis)
+            ?.takeUnless { it == "Expired" }
+    }
+
+    /**
+     * Keeps only active, non-expired requests at [nowMillis], deduplicates by ID, and orders
+     * newest-first by [GlanceRequest.createdAt].
+     */
+    @JvmOverloads
+    fun normalizeActiveRequests(
+        requests: List<GlanceRequest>,
+        nowMillis: Long = System.currentTimeMillis()
+    ): List<GlanceRequest> {
         return requests
-            .filter { it.id.isNotBlank() && it.item.isNotBlank() && it.state.equals(STATE_ACTIVE, ignoreCase = true) }
+            .filter { isRequestActive(it, nowMillis) }
             .distinctBy { it.id }
             .sortedByDescending { it.createdAt }
     }
 
     /**
-     * Inserts or updates an incoming active request at the top of the feed without creating duplicates.
+     * Inserts or updates an incoming active, non-expired request at the top of the feed without
+     * reintroducing expired requests or creating duplicates.
      */
-    fun upsertActiveRequest(current: List<GlanceRequest>, incoming: GlanceRequest): List<GlanceRequest> {
-        if (incoming.id.isBlank() || incoming.item.isBlank() || !incoming.state.equals(STATE_ACTIVE, ignoreCase = true)) {
-            return normalizeActiveRequests(current)
+    @JvmOverloads
+    fun upsertActiveRequest(
+        current: List<GlanceRequest>,
+        incoming: GlanceRequest,
+        nowMillis: Long = System.currentTimeMillis()
+    ): List<GlanceRequest> {
+        if (!isRequestActive(incoming, nowMillis)) {
+            return normalizeActiveRequests(current, nowMillis)
         }
         val withoutDuplicate = current.filterNot { it.id == incoming.id }
-        return normalizeActiveRequests(listOf(incoming) + withoutDuplicate)
+        return normalizeActiveRequests(listOf(incoming) + withoutDuplicate, nowMillis)
     }
 
     @JvmOverloads
