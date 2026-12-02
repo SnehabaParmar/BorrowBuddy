@@ -1,5 +1,7 @@
 package com.borrowbuddy.app.model
 
+import com.borrowbuddy.app.util.ListingAvailabilityStatus
+import com.borrowbuddy.app.util.TimeManagementHelper
 import com.google.firebase.Timestamp
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.firestore.DocumentSnapshot
@@ -8,6 +10,7 @@ import com.google.firebase.firestore.ListenerRegistration
 import com.google.firebase.firestore.Query
 import com.google.firebase.firestore.SetOptions
 import java.util.Date
+import java.util.Locale
 import java.util.concurrent.CopyOnWriteArrayList
 
 /**
@@ -116,6 +119,7 @@ object ItemRepository {
             emptyList()
         }
 
+        val normalizedAvailabilityMode = normalizeAvailabilityMode(item.availabilityMode)
         val map = hashMapOf<String, Any>(
             "title" to item.title,
             "description" to item.description,
@@ -136,13 +140,30 @@ object ItemRepository {
             "completedLends" to item.completedLends,
             "ownerCourse" to item.ownerCourse,
             "isAvailable" to item.isAvailable,
+            "availabilityMode" to normalizedAvailabilityMode,
             "createdAt" to item.createdAt,
             "updatedAt" to item.updatedAt
         )
         item.pickupLocationId?.trim()?.takeIf { it.isNotEmpty() }?.let { trimmedLocationId ->
             map["pickupLocationId"] = trimmedLocationId
         }
+        if (normalizedAvailabilityMode != CampusItem.AVAILABILITY_MODE_MANUAL) {
+            item.availableFromMillis?.takeIf { it > 0L }?.let { fromMs ->
+                map["availableFromMillis"] = fromMs
+            }
+            item.availableUntilMillis?.takeIf { it > 0L }?.let { untilMs ->
+                map["availableUntilMillis"] = untilMs
+            }
+        }
         return map
+    }
+
+    internal fun normalizeAvailabilityMode(rawMode: String?): String {
+        return when (rawMode?.trim()?.uppercase(Locale.US)) {
+            CampusItem.AVAILABILITY_MODE_DATE_RANGE -> CampusItem.AVAILABILITY_MODE_DATE_RANGE
+            CampusItem.AVAILABILITY_MODE_TIME_WINDOW -> CampusItem.AVAILABILITY_MODE_TIME_WINDOW
+            else -> CampusItem.AVAILABILITY_MODE_MANUAL
+        }
     }
 
     /**
@@ -150,10 +171,71 @@ object ItemRepository {
      */
     internal fun parseTimestampMillis(rawValue: Any?): Long? {
         return when (rawValue) {
+            is Double -> rawValue.takeIf { it.isFinite() }?.toLong()
+            is Float -> rawValue.takeIf { it.isFinite() }?.toLong()
             is Number -> rawValue.toLong()
             is Timestamp -> rawValue.toDate().time
             is Date -> rawValue.time
             else -> null
+        }
+    }
+
+    private fun parsePositiveTimestampMillis(rawValue: Any?): Long? {
+        return parseTimestampMillis(rawValue)?.takeIf { it > 0L }
+    }
+
+    /**
+     * Evaluates a listing's effective [ListingAvailabilityStatus] at [nowMillis],
+     * factoring in active exchanges alongside `isAvailable` and scheduled window bounds.
+     */
+    @JvmOverloads
+    fun evaluateAvailability(
+        item: CampusItem,
+        hasActiveExchange: Boolean = !ExchangeRepository.isItemAvailable(item.id),
+        nowMillis: Long = System.currentTimeMillis()
+    ): ListingAvailabilityStatus {
+        return TimeManagementHelper.evaluateAvailabilityStatus(
+            isAvailable = item.isAvailable,
+            availabilityMode = item.availabilityMode,
+            availableFromMillis = item.availableFromMillis,
+            availableUntilMillis = item.availableUntilMillis,
+            hasActiveExchange = hasActiveExchange,
+            nowMillis = nowMillis
+        )
+    }
+
+    /**
+     * Returns `true` only when [item] resolves to [ListingAvailabilityStatus.AVAILABLE] at [nowMillis].
+     */
+    @JvmOverloads
+    fun isItemBorrowable(
+        item: CampusItem,
+        hasActiveExchange: Boolean = !ExchangeRepository.isItemAvailable(item.id),
+        nowMillis: Long = System.currentTimeMillis()
+    ): Boolean {
+        return evaluateAvailability(
+            item = item,
+            hasActiveExchange = hasActiveExchange,
+            nowMillis = nowMillis
+        ) == ListingAvailabilityStatus.AVAILABLE
+    }
+
+    /**
+     * Filters [items] down to listings that are currently borrowable at [nowMillis],
+     * without mutating the source [CampusItem] instances.
+     */
+    @JvmOverloads
+    fun filterBorrowableItems(
+        items: List<CampusItem>,
+        nowMillis: Long = System.currentTimeMillis(),
+        hasActiveExchangeForItem: (CampusItem) -> Boolean = { !ExchangeRepository.isItemAvailable(it.id) }
+    ): List<CampusItem> {
+        return items.filter { item ->
+            isItemBorrowable(
+                item = item,
+                hasActiveExchange = hasActiveExchangeForItem(item),
+                nowMillis = nowMillis
+            )
         }
     }
 
@@ -237,6 +319,17 @@ object ItemRepository {
         val completedLends = (data["completedLends"] as? Number)?.toInt() ?: 0
         val ownerCourse = (data["ownerCourse"] as? String)?.ifBlank { "IMSc.IT Sem 4" } ?: "IMSc.IT Sem 4"
         val isAvailable = (data["isAvailable"] as? Boolean) ?: true
+        val availabilityMode = normalizeAvailabilityMode(data["availabilityMode"] as? String)
+        val availableFromMillis = if (availabilityMode == CampusItem.AVAILABILITY_MODE_MANUAL) {
+            null
+        } else {
+            parsePositiveTimestampMillis(data["availableFromMillis"])
+        }
+        val availableUntilMillis = if (availabilityMode == CampusItem.AVAILABILITY_MODE_MANUAL) {
+            null
+        } else {
+            parsePositiveTimestampMillis(data["availableUntilMillis"])
+        }
         val createdAt = parseTimestampMillis(data["createdAt"]) ?: 0L
         val updatedAt = parseTimestampMillis(data["updatedAt"]) ?: createdAt
 
@@ -264,7 +357,10 @@ object ItemRepository {
             createdAt = createdAt,
             isAvailable = isAvailable,
             updatedAt = updatedAt,
-            pickupLocationId = pickupLocationId
+            pickupLocationId = pickupLocationId,
+            availabilityMode = availabilityMode,
+            availableFromMillis = availableFromMillis,
+            availableUntilMillis = availableUntilMillis
         )
     }
 

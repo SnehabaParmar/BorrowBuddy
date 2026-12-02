@@ -31,8 +31,17 @@ data class CampusItem(
     val createdAt: Long = System.currentTimeMillis(),
     val isAvailable: Boolean = true,
     val updatedAt: Long = createdAt,
-    val pickupLocationId: String? = null
+    val pickupLocationId: String? = null,
+    val availabilityMode: String = AVAILABILITY_MODE_MANUAL,
+    val availableFromMillis: Long? = null,
+    val availableUntilMillis: Long? = null
 ) : Serializable {
+
+    companion object {
+        const val AVAILABILITY_MODE_MANUAL = "MANUAL"
+        const val AVAILABILITY_MODE_DATE_RANGE = "DATE_RANGE"
+        const val AVAILABILITY_MODE_TIME_WINDOW = "TIME_WINDOW"
+    }
 
     /**
      * Resolves the primary remote HTTPS image URL for display.
