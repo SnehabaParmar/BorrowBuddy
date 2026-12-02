@@ -46,5 +46,8 @@ data class ExchangeItem(
     val borrowerNote: String = "",
     var status: ExchangeStatus,
     var currentStepIndex: Int = 1, // 1 to 7
-    val pin: String = "4892"
+    val pin: String = "4892",
+    val requestedDurationMillis: Long? = null,
+    val createdAtMillis: Long? = null,
+    val updatedAtMillis: Long? = null
 )
