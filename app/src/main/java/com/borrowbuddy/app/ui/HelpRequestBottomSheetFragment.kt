@@ -7,13 +7,17 @@ import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
 import android.widget.Toast
+import androidx.core.content.ContextCompat
+import com.borrowbuddy.app.R
 import com.borrowbuddy.app.databinding.FragmentBottomSheetHelpRequestBinding
+import com.borrowbuddy.app.model.CampusRequestRepository
 import com.borrowbuddy.app.model.GlanceRequest
 import com.google.android.material.bottomsheet.BottomSheetDialogFragment
 
-class HelpRequestBottomSheetFragment(
+class HelpRequestBottomSheetFragment @JvmOverloads constructor(
     private val request: GlanceRequest,
-    private val onMarkFulfilled: ((GlanceRequest) -> Unit)? = null
+    private val onMarkFulfilled: ((GlanceRequest) -> Unit)? = null,
+    private val onRequestExpired: ((GlanceRequest) -> Unit)? = null
 ) : BottomSheetDialogFragment() {
 
     private var _binding: FragmentBottomSheetHelpRequestBinding? = null
@@ -35,6 +39,13 @@ class HelpRequestBottomSheetFragment(
         setupActions()
     }
 
+    override fun onResume() {
+        super.onResume()
+        if (_binding != null && isAdded) {
+            refreshExpirationState()
+        }
+    }
+
     private fun bindRequestDetails() {
         binding.tvHelpAvatar.text = request.avatarLetter
         binding.tvHelpRequesterName.text = request.name
@@ -49,13 +60,50 @@ class HelpRequestBottomSheetFragment(
             binding.tvHelpDescription.visibility = View.GONE
         }
 
+        refreshExpirationState()
+
         binding.btnCloseHelpSheet.setOnClickListener {
             dismiss()
         }
     }
 
+    private fun refreshExpirationState(nowMillis: Long = System.currentTimeMillis()) {
+        val ctx = context ?: return
+        val b = _binding ?: return
+
+        if (CampusRequestRepository.isRequestExpired(request, nowMillis)) {
+            b.tvHelpStatusBadge.text = "EXPIRED"
+            b.tvHelpStatusBadge.setBackgroundResource(R.drawable.bg_badge_declined)
+            b.tvHelpStatusBadge.setTextColor(ContextCompat.getColor(ctx, R.color.status_declined_text))
+            b.btnConfirmHelp.isEnabled = false
+            b.btnConfirmHelp.text = "Request Expired"
+            return
+        }
+
+        val remainingValidity = CampusRequestRepository.formatRemainingValidity(request, nowMillis)
+        b.tvHelpStatusBadge.setBackgroundResource(R.drawable.bg_green_pill)
+        b.tvHelpStatusBadge.setTextColor(ContextCompat.getColor(ctx, R.color.status_borrowed_text))
+        b.tvHelpStatusBadge.text = if (remainingValidity != null) {
+            "Active • $remainingValidity"
+        } else {
+            "ACTIVE REQUEST"
+        }
+    }
+
     private fun setupActions() {
         binding.btnConfirmHelp.setOnClickListener {
+            val now = System.currentTimeMillis()
+            if (CampusRequestRepository.isRequestExpired(request, now)) {
+                refreshExpirationState(now)
+                Toast.makeText(
+                    requireContext(),
+                    "This request has expired and can no longer be fulfilled.",
+                    Toast.LENGTH_SHORT
+                ).show()
+                onRequestExpired?.invoke(request)
+                return@setOnClickListener
+            }
+
             binding.layoutHelpSuccessState.visibility = View.VISIBLE
             binding.tvHelpSuccessMsg.text =
                 "Awesome! We've notified ${request.name} that you can help with \"${request.item}\" at ${request.location}."

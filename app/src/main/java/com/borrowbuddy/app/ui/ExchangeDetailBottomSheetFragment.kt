@@ -84,11 +84,19 @@ class ExchangeDetailBottomSheetFragment(
         populateData()
     }
 
+    override fun onResume() {
+        super.onResume()
+        if (_binding != null && isAdded) {
+            populateData()
+        }
+    }
+
     private fun populateData() {
         val item = ExchangeRepository.findById(resolvedExchangeId) ?: run {
             dismiss()
             return
         }
+        val timeInfo = ExchangeTimePresenter.buildDisplayInfo(item)
 
         with(binding) {
             tvDetailExchangeCode.text = "${item.exchangeCode} • ${item.type.name}"
@@ -100,7 +108,7 @@ class ExchangeDetailBottomSheetFragment(
 
             // Status Badge & Description
             tvDetailStepLabel.text = "Step ${item.currentStepIndex} of 7"
-            when (item.status) {
+            when (timeInfo.effectiveStatus) {
                 ExchangeStatus.AWAITING_RESPONSE -> {
                     tvDetailStatusBadge.text = "Awaiting Response"
                     tvDetailStatusBadge.setBackgroundResource(R.drawable.bg_badge_pending)
@@ -116,13 +124,15 @@ class ExchangeDetailBottomSheetFragment(
                     tvDetailStatusBadge.text = "Handover Pending"
                     tvDetailStatusBadge.setBackgroundResource(R.drawable.bg_badge_active)
                     tvDetailStatusBadge.setTextColor(ContextCompat.getColor(requireContext(), R.color.status_active_text))
-                    tvDetailStatusDesc.text = "Exchange accepted! Meet at ${item.pickupSpot} to verify handover."
+                    val safeSpot = com.borrowbuddy.app.util.CampusLocationResolver.sanitizePickupSpotForDisplay(item.pickupSpot)
+                    tvDetailStatusDesc.text = "Exchange accepted! Meet at $safeSpot to verify handover."
                 }
                 ExchangeStatus.BORROWED -> {
                     tvDetailStatusBadge.text = "Borrowed (Active)"
                     tvDetailStatusBadge.setBackgroundResource(R.drawable.bg_badge_borrowed)
                     tvDetailStatusBadge.setTextColor(ContextCompat.getColor(requireContext(), R.color.status_borrowed_text))
-                    tvDetailStatusDesc.text = "Item is actively borrowed. Expected return: ${item.expectedReturnDate}."
+                    tvDetailStatusDesc.text = timeInfo.detailStatusDescription
+                        ?: "Item is actively borrowed. Expected return: ${item.expectedReturnDate}."
                 }
                 ExchangeStatus.RETURN_PENDING -> {
                     tvDetailStatusBadge.text = "Return Pending"
@@ -152,10 +162,11 @@ class ExchangeDetailBottomSheetFragment(
                     tvDetailStatusBadge.text = "Overdue"
                     tvDetailStatusBadge.setBackgroundResource(R.drawable.bg_badge_declined)
                     tvDetailStatusBadge.setTextColor(ContextCompat.getColor(requireContext(), R.color.status_declined_text))
-                    tvDetailStatusDesc.text = "This item has passed the agreed return time."
+                    tvDetailStatusDesc.text = timeInfo.detailStatusDescription
+                        ?: "This item has passed the agreed return time."
                 }
                 else -> {
-                    tvDetailStatusBadge.text = item.status.displayName
+                    tvDetailStatusBadge.text = timeInfo.effectiveStatus.displayName
                 }
             }
 
@@ -187,8 +198,23 @@ class ExchangeDetailBottomSheetFragment(
             tvBorrowerAvatar.setOnClickListener(openBorrowerProfile)
 
             // Terms
-            tvDetailSpot.text = item.pickupSpot
-            tvDetailReturnDate.text = if (item.expectedReturnDate.isNotEmpty()) item.expectedReturnDate else "Not specified"
+            tvDetailSpot.text = com.borrowbuddy.app.util.CampusLocationResolver.sanitizePickupSpotForDisplay(item.pickupSpot)
+            tvDetailReturnDate.text = timeInfo.detailReturnValue
+
+            if (timeInfo.countdownLabel != null) {
+                layoutDetailTimeRemaining.visibility = View.VISIBLE
+                tvDetailTimeRemaining.text = timeInfo.countdownLabel
+                if (timeInfo.isOverdue) {
+                    tvDetailTimeRemaining.setBackgroundResource(R.drawable.bg_badge_declined)
+                    tvDetailTimeRemaining.setTextColor(ContextCompat.getColor(requireContext(), R.color.status_declined_text))
+                } else {
+                    tvDetailTimeRemaining.setBackgroundResource(R.drawable.bg_badge_borrowed)
+                    tvDetailTimeRemaining.setTextColor(ContextCompat.getColor(requireContext(), R.color.status_borrowed_text))
+                }
+            } else {
+                layoutDetailTimeRemaining.visibility = View.GONE
+            }
+
             tvDetailDeposit.text = item.securityDeposit
 
             if (item.borrowerNote.isNotEmpty()) {
@@ -199,7 +225,7 @@ class ExchangeDetailBottomSheetFragment(
             }
 
             // Action Buttons
-            setupActionButtons(item)
+            setupActionButtons(item, timeInfo.effectiveStatus)
 
             btnCloseDetail.setOnClickListener {
                 dismiss()
@@ -273,7 +299,10 @@ class ExchangeDetailBottomSheetFragment(
         }
     }
 
-    private fun setupActionButtons(item: ExchangeItem) {
+    private fun setupActionButtons(
+        item: ExchangeItem,
+        effectiveStatus: ExchangeStatus = item.status
+    ) {
         with(binding) {
             btnDetailPrimary.isEnabled = true
             btnDetailSecondary.isEnabled = true
@@ -281,7 +310,7 @@ class ExchangeDetailBottomSheetFragment(
             btnDetailSecondary.alpha = 1.0f
 
             if (item.type == ExchangeType.BORROW) {
-                when (item.status) {
+                when (effectiveStatus) {
                     ExchangeStatus.AWAITING_RESPONSE -> {
                         btnDetailSecondary.visibility = View.GONE
                         btnDetailPrimary.visibility = View.VISIBLE
@@ -314,7 +343,8 @@ class ExchangeDetailBottomSheetFragment(
                             passSheet.show(parentFragmentManager, "ExchangePassSheet")
                         }
                     }
-                    ExchangeStatus.BORROWED -> {
+                    ExchangeStatus.BORROWED,
+                    ExchangeStatus.OVERDUE -> {
                         btnDetailSecondary.visibility = View.GONE
                         btnDetailPrimary.visibility = View.VISIBLE
                         btnDetailPrimary.text = "Initiate Return"
@@ -349,7 +379,7 @@ class ExchangeDetailBottomSheetFragment(
                 }
             } else {
                 // LEND Tab
-                when (item.status) {
+                when (effectiveStatus) {
                     ExchangeStatus.AWAITING_RESPONSE -> {
                         btnDetailSecondary.visibility = View.VISIBLE
                         btnDetailSecondary.text = "Decline"
@@ -412,6 +442,12 @@ class ExchangeDetailBottomSheetFragment(
                         btnDetailSecondary.visibility = View.GONE
                         btnDetailPrimary.visibility = View.VISIBLE
                         btnDetailPrimary.text = "Item With Borrower"
+                        btnDetailPrimary.isEnabled = false
+                    }
+                    ExchangeStatus.OVERDUE -> {
+                        btnDetailSecondary.visibility = View.GONE
+                        btnDetailPrimary.visibility = View.VISIBLE
+                        btnDetailPrimary.text = "Overdue • With Borrower"
                         btnDetailPrimary.isEnabled = false
                     }
                     ExchangeStatus.RETURN_PENDING -> {

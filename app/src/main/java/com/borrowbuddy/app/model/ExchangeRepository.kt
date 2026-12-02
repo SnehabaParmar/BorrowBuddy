@@ -3,6 +3,8 @@ package com.borrowbuddy.app.model
 import com.borrowbuddy.app.R
 import com.borrowbuddy.app.ui.HandoverVerificationMethod
 import com.borrowbuddy.app.ui.HandoverVerificationResult
+import com.borrowbuddy.app.util.ListingAvailabilityStatus
+import com.borrowbuddy.app.util.TimeManagementHelper
 import com.google.firebase.Timestamp
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.firestore.DocumentSnapshot
@@ -625,10 +627,106 @@ object ExchangeRepository {
 
     internal fun parseTimestampMillis(rawValue: Any?): Long? {
         return when (rawValue) {
+            is Double -> rawValue.takeIf { it.isFinite() }?.toLong()
+            is Float -> rawValue.takeIf { it.isFinite() }?.toLong()
             is Number -> rawValue.toLong()
             is Timestamp -> rawValue.toDate().time
             is Date -> rawValue.time
             else -> null
+        }
+    }
+
+    private fun parsePositiveMillis(rawValue: Any?): Long? {
+        return parseTimestampMillis(rawValue)?.takeIf { it > 0L }
+    }
+
+    private fun parsePositiveDurationMillis(rawValue: Any?): Long? {
+        val number = rawValue as? Number ?: return null
+        val candidate = when (number) {
+            is Double -> number.takeIf { it.isFinite() }?.toLong()
+            is Float -> number.takeIf { it.isFinite() }?.toLong()
+            else -> number.toLong()
+        }
+        return candidate?.takeIf { it > 0L }
+    }
+
+    /**
+     * Validates a borrower's agreed [requestedDurationMillis] against a listing's [maxDurationLabel]
+     * using [TimeManagementHelper] as the single source of duration policy truth.
+     *
+     * Returns `null` when valid, or a user-facing error message when the requested duration is
+     * missing, non-positive, invalid, or exceeds the listing's maximum duration.
+     * `"Flexible"` imposes no upper duration limit while still requiring a positive duration.
+     */
+    fun validateRequestedBorrowDuration(
+        maxDurationLabel: String?,
+        requestedDurationMillis: Long?
+    ): String? {
+        if (requestedDurationMillis == null || requestedDurationMillis <= 0L) {
+            return "Select a valid borrowing duration"
+        }
+        val spec = TimeManagementHelper.parseBorrowDuration(maxDurationLabel)
+            ?: return "Unsupported listing borrowing duration"
+        if (spec.isFlexible) {
+            return null
+        }
+        val maxMillis = spec.maxDurationMillis ?: return "Unsupported listing borrowing duration"
+        if (requestedDurationMillis > maxMillis) {
+            return "Requested duration exceeds the maximum allowed (${spec.canonicalLabel})"
+        }
+        return null
+    }
+
+    /**
+     * Resolves the confirmed handover timestamp in epoch milliseconds from [exchange].
+     *
+     * Existing Firestore security rules write `updatedAt = now` when `CONFIRM_HANDOVER` moves an
+     * exchange into `BORROWED`. While active in `BORROWED` or `OVERDUE`, `updatedAtMillis` serves
+     * as the handover anchor without requiring additional handover fields in Firestore updates.
+     */
+    fun resolveHandoverAtMillis(exchange: ExchangeItem): Long? {
+        if (exchange.status != ExchangeStatus.BORROWED && exchange.status != ExchangeStatus.OVERDUE) {
+            return null
+        }
+        return exchange.updatedAtMillis?.takeIf { it > 0L }
+    }
+
+    /**
+     * Calculates the effective return deadline (`handoverAtMillis + requestedDurationMillis`)
+     * using overflow-safe arithmetic via [TimeManagementHelper].
+     *
+     * Returns `null` before handover, when legacy timestamps/durations are missing, or on overflow.
+     */
+    fun calculateEffectiveDueAtMillis(exchange: ExchangeItem): Long? {
+        val handoverAtMillis = resolveHandoverAtMillis(exchange) ?: return null
+        val requestedDurationMillis = exchange.requestedDurationMillis?.takeIf { it > 0L } ?: return null
+        return TimeManagementHelper.calculateDeadlineMillis(handoverAtMillis, requestedDurationMillis)
+    }
+
+    /**
+     * Derives the local display/effective [ExchangeStatus] for [exchange] at [nowMillis] without
+     * mutating Firestore:
+     * - `BORROWED` transitions effectively to `OVERDUE` once its calculated deadline passes.
+     * - Existing `OVERDUE` status stays `OVERDUE`.
+     * - Non-`BORROWED` statuses (`RETURN_PENDING`, `COMPLETED`, `CANCELLED`, etc.) are unchanged.
+     * - Legacy exchanges lacking valid handover or duration timestamps stay `BORROWED`.
+     */
+    @JvmOverloads
+    fun resolveEffectiveStatus(
+        exchange: ExchangeItem,
+        nowMillis: Long = System.currentTimeMillis()
+    ): ExchangeStatus {
+        if (exchange.status == ExchangeStatus.OVERDUE) {
+            return ExchangeStatus.OVERDUE
+        }
+        if (exchange.status != ExchangeStatus.BORROWED) {
+            return exchange.status
+        }
+        val dueAtMillis = calculateEffectiveDueAtMillis(exchange) ?: return ExchangeStatus.BORROWED
+        return if (TimeManagementHelper.hasDeadlinePassed(dueAtMillis, nowMillis)) {
+            ExchangeStatus.OVERDUE
+        } else {
+            ExchangeStatus.BORROWED
         }
     }
 
@@ -658,7 +756,7 @@ object ExchangeRepository {
         updatedAtMillis: Long = createdAtMillis
     ): Map<String, Any> {
         val remoteImageUri = item.imageUri.trim().takeIf { it.startsWith("https://", ignoreCase = true) }.orEmpty()
-        return hashMapOf(
+        val map = hashMapOf<String, Any>(
             "id" to item.id,
             "exchangeCode" to item.exchangeCode,
             "itemId" to item.itemId,
@@ -686,6 +784,10 @@ object ExchangeRepository {
             "createdAt" to createdAtMillis,
             "updatedAt" to updatedAtMillis
         )
+        item.requestedDurationMillis?.takeIf { it > 0L }?.let { durationMs ->
+            map["requestedDurationMillis"] = durationMs
+        }
+        return map
     }
 
     fun mapToExchangeItem(id: String, data: Map<String, Any>?, currentUserUid: String): ExchangeItem? {
@@ -705,6 +807,9 @@ object ExchangeRepository {
         val isFree = (data["isFree"] as? Boolean) ?: priceLabel.equals("FREE", ignoreCase = true)
         val rawImageUri = (data["imageUri"] as? String)?.trim().orEmpty()
         val safeImageUri = if (rawImageUri.startsWith("https://", ignoreCase = true)) rawImageUri else ""
+        val requestedDurationMillis = parsePositiveDurationMillis(data["requestedDurationMillis"])
+        val createdAtMillis = parsePositiveMillis(data["createdAt"])
+        val updatedAtMillis = parsePositiveMillis(data["updatedAt"])
 
         return ExchangeItem(
             id = id,
@@ -732,7 +837,10 @@ object ExchangeRepository {
             borrowerNote = (data["borrowerNote"] as? String).orEmpty(),
             status = status,
             currentStepIndex = stepIndex,
-            pin = (data["pin"] as? String)?.trim().orEmpty()
+            pin = (data["pin"] as? String)?.trim().orEmpty(),
+            requestedDurationMillis = requestedDurationMillis,
+            createdAtMillis = createdAtMillis,
+            updatedAtMillis = updatedAtMillis
         )
     }
 
@@ -786,6 +894,23 @@ object ExchangeRepository {
         }
     }
 
+    /**
+     * Returns the effective [ExchangeStatus] of the active exchange holding [itemId] at [nowMillis],
+     * or `null` when no exchange in [ACTIVE_ITEM_STATUSES] holds it.
+     */
+    @JvmOverloads
+    fun getActiveExchangeStatusForItem(
+        itemId: String,
+        nowMillis: Long = System.currentTimeMillis()
+    ): ExchangeStatus? {
+        if (itemId.isBlank()) return null
+        return synchronized(repoLock) {
+            exchangeList
+                .firstOrNull { it.itemId == itemId && it.status in ACTIVE_ITEM_STATUSES }
+                ?.let { resolveEffectiveStatus(it, nowMillis) }
+        }
+    }
+
     fun countCompletedLends(ownerUid: String): Int {
         if (ownerUid.isBlank()) return 0
         return synchronized(repoLock) {
@@ -822,28 +947,88 @@ object ExchangeRepository {
         listeners.forEach { it.invoke() }
     }
 
-    fun getAll(): List<ExchangeItem> = synchronized(repoLock) { exchangeList.toList() }
+    /**
+     * Returns a copy of [exchange] whose `status` reflects local overdue evaluation at [nowMillis]
+     * without mutating Firestore or modifying non-`BORROWED` statuses.
+     */
+    @JvmOverloads
+    fun applyEffectiveStatus(
+        exchange: ExchangeItem,
+        nowMillis: Long = System.currentTimeMillis()
+    ): ExchangeItem {
+        val effectiveStatus = resolveEffectiveStatus(exchange, nowMillis)
+        return if (effectiveStatus == exchange.status) {
+            exchange
+        } else {
+            exchange.copy(status = effectiveStatus)
+        }
+    }
 
-    fun getBorrowItems(): List<ExchangeItem> = synchronized(repoLock) {
+    @JvmOverloads
+    fun getAll(nowMillis: Long = System.currentTimeMillis()): List<ExchangeItem> = synchronized(repoLock) {
+        exchangeList.map { applyEffectiveStatus(it, nowMillis) }
+    }
+
+    @JvmOverloads
+    fun getBorrowItems(nowMillis: Long = System.currentTimeMillis()): List<ExchangeItem> = synchronized(repoLock) {
         val currentUid = listeningUid ?: try { auth?.currentUser?.uid } catch (_: Exception) { null }
-        if (!currentUid.isNullOrBlank()) {
+        val filtered = if (!currentUid.isNullOrBlank()) {
             exchangeList.filter { resolveExchangeType(it.ownerUid, it.borrowerUid, currentUid) == ExchangeType.BORROW }
         } else {
             exchangeList.filter { it.type == ExchangeType.BORROW }
         }
+        filtered.map { applyEffectiveStatus(it, nowMillis) }
     }
 
-    fun getLendItems(): List<ExchangeItem> = synchronized(repoLock) {
+    @JvmOverloads
+    fun getLendItems(nowMillis: Long = System.currentTimeMillis()): List<ExchangeItem> = synchronized(repoLock) {
         val currentUid = listeningUid ?: try { auth?.currentUser?.uid } catch (_: Exception) { null }
-        if (!currentUid.isNullOrBlank()) {
+        val filtered = if (!currentUid.isNullOrBlank()) {
             exchangeList.filter { resolveExchangeType(it.ownerUid, it.borrowerUid, currentUid) == ExchangeType.LEND }
         } else {
             exchangeList.filter { it.type == ExchangeType.LEND }
         }
+        filtered.map { applyEffectiveStatus(it, nowMillis) }
     }
 
-    fun findById(id: String): ExchangeItem? = synchronized(repoLock) {
-        exchangeList.find { it.id == id }
+    @JvmOverloads
+    fun findById(id: String, nowMillis: Long = System.currentTimeMillis()): ExchangeItem? = synchronized(repoLock) {
+        exchangeList.find { it.id == id }?.let { applyEffectiveStatus(it, nowMillis) }
+    }
+
+    /**
+     * Evaluates whether [item] can currently receive a new borrow request at [nowMillis].
+     * Returns `null` when borrowable, or a descriptive failure message when blocked.
+     */
+    @JvmOverloads
+    internal fun evaluateBorrowEligibility(
+        item: CampusItem,
+        hasActiveExchange: Boolean = !isItemAvailable(item.id),
+        nowMillis: Long = System.currentTimeMillis()
+    ): String? {
+        val status = ItemRepository.evaluateAvailability(
+            item = item,
+            hasActiveExchange = hasActiveExchange,
+            nowMillis = nowMillis
+        )
+        return when (status) {
+            ListingAvailabilityStatus.AVAILABLE -> null
+            ListingAvailabilityStatus.LENT_OUT -> "This item is currently lent out"
+            ListingAvailabilityStatus.PAUSED -> "This listing is currently paused by the owner"
+            ListingAvailabilityStatus.UPCOMING -> {
+                val detail = TimeManagementHelper.formatAvailabilityUnavailableReason(
+                    status = status,
+                    availableFromMillis = item.availableFromMillis,
+                    availabilityMode = item.availabilityMode
+                )
+                if (detail != null) {
+                    "This listing is not borrowable yet ($detail)"
+                } else {
+                    "This listing is not available yet"
+                }
+            }
+            ListingAvailabilityStatus.EXPIRED -> "This listing's availability period has ended"
+        }
     }
 
     @JvmOverloads
@@ -852,6 +1037,7 @@ object ExchangeRepository {
         returnTime: String,
         borrowerNote: String,
         pin: String,
+        requestedDurationMillis: Long? = null,
         onComplete: ((Boolean, String?) -> Unit)? = null
     ): ExchangeItem {
         val currentProfile = StudentProfileRepository.getCurrentUserProfile()
@@ -859,11 +1045,14 @@ object ExchangeRepository {
         val borrowerUid = currentAuth?.uid?.takeIf { it.isNotBlank() } ?: currentProfile.id
         val borrowerName = currentAuth?.displayName?.ifBlank { currentProfile.fullName } ?: currentProfile.fullName
         val remoteUrl = item.primaryImageUrl.ifBlank { item.imageUri }
+        val now = System.currentTimeMillis()
+        val effectiveDurationLabel = item.maxDuration.ifBlank { TimeManagementHelper.LABEL_ONE_DAY }
 
         val fs = firestore
         val docRef = fs?.collection(COLLECTION_EXCHANGES)?.document()
-        val generatedId = docRef?.id ?: ("ex_b_" + System.currentTimeMillis())
+        val generatedId = docRef?.id ?: ("ex_b_$now")
 
+        val validDurationMillis = requestedDurationMillis?.takeIf { it > 0L }
         val newExchange = ExchangeItem(
             id = generatedId,
             itemId = item.id,
@@ -880,7 +1069,7 @@ object ExchangeRepository {
             borrowerDept = currentProfile.department,
             borrowerUid = borrowerUid,
             pickupSpot = item.pickupSpot,
-            duration = item.maxDuration.ifBlank { "1 Day" },
+            duration = effectiveDurationLabel,
             priceLabel = item.priceLabel,
             isFree = item.isFree,
             securityDeposit = item.securityDeposit,
@@ -889,8 +1078,29 @@ object ExchangeRepository {
             borrowerNote = borrowerNote,
             status = ExchangeStatus.AWAITING_RESPONSE,
             currentStepIndex = 1,
-            pin = pin
+            pin = pin,
+            requestedDurationMillis = validDurationMillis,
+            createdAtMillis = now,
+            updatedAtMillis = now
         )
+
+        if (requestedDurationMillis != null) {
+            val durationError = validateRequestedBorrowDuration(effectiveDurationLabel, requestedDurationMillis)
+            if (durationError != null) {
+                onComplete?.invoke(false, durationError)
+                return newExchange
+            }
+        }
+
+        val localAvailabilityError = evaluateBorrowEligibility(
+            item = item,
+            hasActiveExchange = !isItemAvailable(item.id),
+            nowMillis = now
+        )
+        if (localAvailabilityError != null) {
+            onComplete?.invoke(false, localAvailabilityError)
+            return newExchange
+        }
 
         if (fs == null || !isFirebaseAvailable) {
             val duplicate = synchronized(repoLock) {
@@ -942,57 +1152,98 @@ object ExchangeRepository {
             return newExchange
         }
 
-        val now = System.currentTimeMillis()
-        fs.collection(COLLECTION_EXCHANGES)
-            .whereEqualTo("borrowerUid", signedInUid)
-            .whereEqualTo("itemId", item.id)
+        // Verify the latest Firestore item document before submitting (best-effort client check; not atomic)
+        fs.collection(ItemRepository.COLLECTION_ITEMS).document(item.id)
             .get()
-            .addOnSuccessListener { snapshot ->
-                val hasRemoteDuplicate = snapshot.documents.any { doc ->
-                    val status = parseStatus(doc.getString("status"))
-                    status in OPEN_REQUEST_STATUSES
+            .addOnSuccessListener { itemSnapshot ->
+                val latestItem = if (itemSnapshot.exists()) {
+                    ItemRepository.docToCampusItem(itemSnapshot)
+                } else {
+                    null
                 }
-                if (hasRemoteDuplicate) {
+                if (latestItem == null) {
                     synchronized(repoLock) {
                         pendingSubmissionKeys.remove(submissionKey)
                     }
-                    onComplete?.invoke(false, "You already have an active borrow request for this item")
+                    onComplete?.invoke(false, "This listing is no longer available")
                     return@addOnSuccessListener
                 }
 
-                val dataMap = exchangeToMap(newExchange, createdAtMillis = now, updatedAtMillis = now)
-                fs.collection(COLLECTION_EXCHANGES).document(newExchange.id).set(dataMap)
-                    .addOnSuccessListener {
-                        synchronized(repoLock) {
-                            pendingSubmissionKeys.remove(submissionKey)
-                            if (listeningUid == signedInUid) {
-                                remoteBorrowMap[newExchange.id] = now to newExchange
-                                rebuildExchangeListLocked(signedInUid)
-                            } else if (exchangeList.none { it.id == newExchange.id }) {
-                                exchangeList.add(0, newExchange)
-                            }
-                            unseenCategories.add("BORROW_PENDING")
+                val latestAvailabilityError = evaluateBorrowEligibility(
+                    item = latestItem,
+                    hasActiveExchange = !isItemAvailable(latestItem.id),
+                    nowMillis = System.currentTimeMillis()
+                )
+                if (latestAvailabilityError != null) {
+                    synchronized(repoLock) {
+                        pendingSubmissionKeys.remove(submissionKey)
+                    }
+                    onComplete?.invoke(false, latestAvailabilityError)
+                    return@addOnSuccessListener
+                }
+
+                fs.collection(COLLECTION_EXCHANGES)
+                    .whereEqualTo("borrowerUid", signedInUid)
+                    .whereEqualTo("itemId", item.id)
+                    .get()
+                    .addOnSuccessListener { snapshot ->
+                        val hasRemoteDuplicate = snapshot.documents.any { doc ->
+                            val status = parseStatus(doc.getString("status"))
+                            status in OPEN_REQUEST_STATUSES
                         }
-                        NotificationRepository.publishExchangeNotification(
-                            exchange = newExchange,
-                            newStatus = ExchangeStatus.AWAITING_RESPONSE,
-                            actorUid = signedInUid
-                        )
-                        notifyChanges()
-                        onComplete?.invoke(true, null)
+                        if (hasRemoteDuplicate) {
+                            synchronized(repoLock) {
+                                pendingSubmissionKeys.remove(submissionKey)
+                            }
+                            onComplete?.invoke(false, "You already have an active borrow request for this item")
+                            return@addOnSuccessListener
+                        }
+
+                        val writeNow = System.currentTimeMillis()
+                        val dataMap = exchangeToMap(newExchange, createdAtMillis = writeNow, updatedAtMillis = writeNow)
+                        fs.collection(COLLECTION_EXCHANGES).document(newExchange.id).set(dataMap)
+                            .addOnSuccessListener {
+                                val storedExchange = newExchange.copy(
+                                    createdAtMillis = writeNow,
+                                    updatedAtMillis = writeNow
+                                )
+                                synchronized(repoLock) {
+                                    pendingSubmissionKeys.remove(submissionKey)
+                                    if (listeningUid == signedInUid) {
+                                        remoteBorrowMap[storedExchange.id] = writeNow to storedExchange
+                                        rebuildExchangeListLocked(signedInUid)
+                                    } else if (exchangeList.none { it.id == storedExchange.id }) {
+                                        exchangeList.add(0, storedExchange)
+                                    }
+                                    unseenCategories.add("BORROW_PENDING")
+                                }
+                                NotificationRepository.publishExchangeNotification(
+                                    exchange = storedExchange,
+                                    newStatus = ExchangeStatus.AWAITING_RESPONSE,
+                                    actorUid = signedInUid
+                                )
+                                notifyChanges()
+                                onComplete?.invoke(true, null)
+                            }
+                            .addOnFailureListener { e ->
+                                synchronized(repoLock) {
+                                    pendingSubmissionKeys.remove(submissionKey)
+                                }
+                                onComplete?.invoke(false, e.localizedMessage ?: "Failed to submit borrow request")
+                            }
                     }
                     .addOnFailureListener { e ->
                         synchronized(repoLock) {
                             pendingSubmissionKeys.remove(submissionKey)
                         }
-                        onComplete?.invoke(false, e.localizedMessage ?: "Failed to submit borrow request")
+                        onComplete?.invoke(false, e.localizedMessage ?: "Failed to verify existing requests")
                     }
             }
             .addOnFailureListener { e ->
                 synchronized(repoLock) {
                     pendingSubmissionKeys.remove(submissionKey)
                 }
-                onComplete?.invoke(false, e.localizedMessage ?: "Failed to verify existing requests")
+                onComplete?.invoke(false, e.localizedMessage ?: "Failed to verify listing availability")
             }
 
         return newExchange
@@ -1246,11 +1497,18 @@ object ExchangeRepository {
                     validateTransition(action, item.status, item.ownerUid, item.borrowerUid, null)
                 }
                 if (err != null) return@synchronized err
-                item.status = spec.targetStatus
-                item.currentStepIndex = spec.targetStepIndex
-                if (spec.targetStatus == ExchangeStatus.BORROWED && item.handoverDate.isBlank()) {
-                    exchangeList[idx] = item.copy(handoverDate = "Just now")
+                val now = System.currentTimeMillis()
+                val updatedHandoverDate = if (spec.targetStatus == ExchangeStatus.BORROWED && item.handoverDate.isBlank()) {
+                    "Just now"
+                } else {
+                    item.handoverDate
                 }
+                exchangeList[idx] = item.copy(
+                    status = spec.targetStatus,
+                    currentStepIndex = spec.targetStepIndex,
+                    handoverDate = updatedHandoverDate,
+                    updatedAtMillis = now
+                )
                 null
             }
             if (validationError != null) {
@@ -1363,7 +1621,8 @@ object ExchangeRepository {
                         "Just now"
                     } else {
                         parsedItem.handoverDate
-                    }
+                    },
+                    updatedAtMillis = now
                 )
             }
 
@@ -1410,7 +1669,7 @@ object ExchangeRepository {
         }.addOnSuccessListener {
             synchronized(repoLock) {
                 pendingTransitionIds.remove(id)
-                updateLocalExchangeCacheLocked(id, spec)
+                updateLocalExchangeCacheLocked(id, spec, updatedAtMillis = now)
             }
             updatedServerExchange?.let { updatedExchange ->
                 NotificationRepository.publishExchangeNotification(
@@ -1429,21 +1688,27 @@ object ExchangeRepository {
         }
     }
 
-    private fun updateLocalExchangeCacheLocked(id: String, spec: TransitionSpec) {
+    private fun updateLocalExchangeCacheLocked(
+        id: String,
+        spec: TransitionSpec,
+        updatedAtMillis: Long = System.currentTimeMillis()
+    ) {
         val handoverValue = if (spec.targetStatus == ExchangeStatus.BORROWED) "Just now" else null
 
         remoteBorrowMap[id]?.let { (createdAt, item) ->
             remoteBorrowMap[id] = createdAt to item.copy(
                 status = spec.targetStatus,
                 currentStepIndex = spec.targetStepIndex,
-                handoverDate = item.handoverDate.ifBlank { handoverValue.orEmpty() }
+                handoverDate = item.handoverDate.ifBlank { handoverValue.orEmpty() },
+                updatedAtMillis = updatedAtMillis
             )
         }
         remoteLendMap[id]?.let { (createdAt, item) ->
             remoteLendMap[id] = createdAt to item.copy(
                 status = spec.targetStatus,
                 currentStepIndex = spec.targetStepIndex,
-                handoverDate = item.handoverDate.ifBlank { handoverValue.orEmpty() }
+                handoverDate = item.handoverDate.ifBlank { handoverValue.orEmpty() },
+                updatedAtMillis = updatedAtMillis
             )
         }
 
@@ -1454,11 +1719,16 @@ object ExchangeRepository {
             val idx = exchangeList.indexOfFirst { it.id == id }
             if (idx != -1) {
                 val item = exchangeList[idx]
-                item.status = spec.targetStatus
-                item.currentStepIndex = spec.targetStepIndex
-                if (handoverValue != null && item.handoverDate.isBlank()) {
-                    exchangeList[idx] = item.copy(handoverDate = handoverValue)
-                }
+                exchangeList[idx] = item.copy(
+                    status = spec.targetStatus,
+                    currentStepIndex = spec.targetStepIndex,
+                    handoverDate = if (handoverValue != null && item.handoverDate.isBlank()) {
+                        handoverValue
+                    } else {
+                        item.handoverDate
+                    },
+                    updatedAtMillis = updatedAtMillis
+                )
             }
         }
     }

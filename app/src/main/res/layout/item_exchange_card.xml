@@ -149,9 +149,58 @@
                         android:ellipsize="end"
                         android:fontFamily="sans-serif"
                         android:maxLines="1"
-                        android:text="Main Library • 2m"
+                        android:text="Main Library"
                         android:textColor="@color/brand_slate"
                         android:textSize="11.5sp" />
+                </LinearLayout>
+
+                <!-- Return Schedule & Countdown / Overdue Pill Row -->
+                <LinearLayout
+                    android:id="@+id/layoutReturnSchedule"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="4dp"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal"
+                    android:visibility="gone"
+                    tools:visibility="visible">
+
+                    <ImageView
+                        android:id="@+id/ivScheduleIcon"
+                        android:layout_width="13dp"
+                        android:layout_height="13dp"
+                        android:src="@drawable/ic_clock"
+                        app:tint="@color/brand_blue" />
+
+                    <TextView
+                        android:id="@+id/tvReturnSchedule"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_marginStart="4dp"
+                        android:layout_weight="1"
+                        android:ellipsize="end"
+                        android:fontFamily="sans-serif-medium"
+                        android:maxLines="1"
+                        android:text="Due 04 Dec, 5:00 PM"
+                        android:textColor="@color/brand_navy"
+                        android:textSize="11sp" />
+
+                    <TextView
+                        android:id="@+id/tvTimeStatusPill"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginStart="6dp"
+                        android:background="@drawable/bg_badge_borrowed"
+                        android:fontFamily="sans-serif-bold"
+                        android:paddingStart="7dp"
+                        android:paddingTop="2dp"
+                        android:paddingEnd="7dp"
+                        android:paddingBottom="2dp"
+                        android:text="Due in 4h"
+                        android:textColor="@color/status_borrowed_text"
+                        android:textSize="10sp"
+                        android:visibility="gone"
+                        tools:visibility="visible" />
                 </LinearLayout>
             </LinearLayout>
         </LinearLayout>

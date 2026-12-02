@@ -104,11 +104,12 @@ class ExchangesFragment : Fragment() {
 
     override fun onResume() {
         super.onResume()
-        if (_binding != null && hasPendingNavigation) {
+        if (_binding == null) return
+        if (hasPendingNavigation) {
             hasPendingNavigation = false
             switchTab(savedTab)
-            populateAll()
         }
+        populateAll()
     }
 
     private fun setupTabs() {
@@ -446,9 +447,11 @@ class ExchangesFragment : Fragment() {
 
     private fun createCardView(item: ExchangeItem): View {
         val cardBinding = ItemExchangeCardBinding.inflate(layoutInflater)
+        val context = requireContext()
+        val timeInfo = ExchangeTimePresenter.buildDisplayInfo(item)
 
         // Status Badge & Header Info
-        bindStatusBadge(cardBinding, item)
+        bindStatusBadge(cardBinding, item, timeInfo.effectiveStatus)
         cardBinding.tvDurationPrice.text = "${item.priceLabel} • ${item.duration}"
         cardBinding.tvItemTitle.text = item.title
 
@@ -469,11 +472,43 @@ class ExchangesFragment : Fragment() {
         // Direct contextual navigation to Public Student Profile
         cardBinding.layoutPersonInfo.setOnClickListener {
             val uid = if (otherStudentUid.isNotBlank()) otherStudentUid else null
-            com.borrowbuddy.app.StudentProfileActivity.start(requireContext(), uid, otherStudentName)
+            com.borrowbuddy.app.StudentProfileActivity.start(context, uid, otherStudentName)
         }
 
         // Location
-        cardBinding.tvPickupSpot.text = item.pickupSpot
+        cardBinding.tvPickupSpot.text = com.borrowbuddy.app.util.CampusLocationResolver.sanitizePickupSpotForDisplay(item.pickupSpot)
+
+        // Return Schedule & Remaining / Overdue Status
+        if (timeInfo.cardScheduleSummary != null) {
+            cardBinding.layoutReturnSchedule.visibility = View.VISIBLE
+            cardBinding.tvReturnSchedule.text = timeInfo.cardScheduleSummary
+            if (timeInfo.isOverdue) {
+                cardBinding.tvReturnSchedule.setTextColor(ContextCompat.getColor(context, R.color.status_declined_text))
+                cardBinding.ivScheduleIcon.imageTintList = ContextCompat.getColorStateList(context, R.color.status_declined_text)
+            } else if (timeInfo.effectiveStatus == ExchangeStatus.BORROWED) {
+                cardBinding.tvReturnSchedule.setTextColor(ContextCompat.getColor(context, R.color.brand_navy))
+                cardBinding.ivScheduleIcon.imageTintList = ContextCompat.getColorStateList(context, R.color.status_borrowed_text)
+            } else {
+                cardBinding.tvReturnSchedule.setTextColor(ContextCompat.getColor(context, R.color.brand_slate))
+                cardBinding.ivScheduleIcon.imageTintList = ContextCompat.getColorStateList(context, R.color.brand_slate)
+            }
+
+            if (timeInfo.countdownLabel != null) {
+                cardBinding.tvTimeStatusPill.visibility = View.VISIBLE
+                cardBinding.tvTimeStatusPill.text = timeInfo.countdownLabel
+                if (timeInfo.isOverdue) {
+                    cardBinding.tvTimeStatusPill.setBackgroundResource(R.drawable.bg_badge_declined)
+                    cardBinding.tvTimeStatusPill.setTextColor(ContextCompat.getColor(context, R.color.status_declined_text))
+                } else {
+                    cardBinding.tvTimeStatusPill.setBackgroundResource(R.drawable.bg_badge_borrowed)
+                    cardBinding.tvTimeStatusPill.setTextColor(ContextCompat.getColor(context, R.color.status_borrowed_text))
+                }
+            } else {
+                cardBinding.tvTimeStatusPill.visibility = View.GONE
+            }
+        } else {
+            cardBinding.layoutReturnSchedule.visibility = View.GONE
+        }
 
         // Borrower Note
         if (item.borrowerNote.isNotEmpty()) {
@@ -489,14 +524,18 @@ class ExchangesFragment : Fragment() {
         }
 
         // Contextual Buttons Configuration
-        setupCardActions(cardBinding, item)
+        setupCardActions(cardBinding, item, timeInfo.effectiveStatus)
 
         return cardBinding.root
     }
 
-    private fun bindStatusBadge(cardBinding: ItemExchangeCardBinding, item: ExchangeItem) {
+    private fun bindStatusBadge(
+        cardBinding: ItemExchangeCardBinding,
+        item: ExchangeItem,
+        effectiveStatus: ExchangeStatus = item.status
+    ) {
         val context = requireContext()
-        when (item.status) {
+        when (effectiveStatus) {
             ExchangeStatus.AWAITING_RESPONSE -> {
                 cardBinding.tvStatusBadge.text = if (item.type == ExchangeType.BORROW) "Awaiting Response" else "Action Required"
                 cardBinding.tvStatusBadge.setBackgroundResource(R.drawable.bg_badge_pending)
@@ -539,16 +578,20 @@ class ExchangesFragment : Fragment() {
                 cardBinding.tvStatusBadge.setTextColor(ContextCompat.getColor(context, R.color.status_declined_text))
             }
             else -> {
-                cardBinding.tvStatusBadge.text = item.status.displayName
+                cardBinding.tvStatusBadge.text = effectiveStatus.displayName
             }
         }
     }
 
-    private fun setupCardActions(cardBinding: ItemExchangeCardBinding, item: ExchangeItem) {
+    private fun setupCardActions(
+        cardBinding: ItemExchangeCardBinding,
+        item: ExchangeItem,
+        effectiveStatus: ExchangeStatus = item.status
+    ) {
         val context = requireContext()
 
         if (item.type == ExchangeType.BORROW) {
-            when (item.status) {
+            when (effectiveStatus) {
                 ExchangeStatus.AWAITING_RESPONSE -> {
                     cardBinding.btnActionSecondary.text = "Cancel"
                     cardBinding.btnActionSecondary.setTextColor(ContextCompat.getColor(context, R.color.status_declined_text))
@@ -588,7 +631,9 @@ class ExchangesFragment : Fragment() {
                         openPassSheet(item)
                     }
                 }
-                ExchangeStatus.BORROWED -> {
+                ExchangeStatus.BORROWED,
+                ExchangeStatus.OVERDUE -> {
+                    cardBinding.btnActionSecondary.visibility = View.VISIBLE
                     cardBinding.btnActionSecondary.text = "View Details"
                     cardBinding.btnActionSecondary.setTextColor(ContextCompat.getColor(context, R.color.brand_navy))
                     cardBinding.btnActionSecondary.strokeColor = ContextCompat.getColorStateList(context, R.color.border_light)
@@ -623,7 +668,7 @@ class ExchangesFragment : Fragment() {
             }
         } else {
             // LEND Tab
-            when (item.status) {
+            when (effectiveStatus) {
                 ExchangeStatus.AWAITING_RESPONSE -> {
                     cardBinding.btnActionSecondary.text = "Decline"
                     cardBinding.btnActionSecondary.setTextColor(ContextCompat.getColor(context, R.color.status_declined_text))

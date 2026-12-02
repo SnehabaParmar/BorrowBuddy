@@ -421,7 +421,7 @@
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
                         android:fontFamily="sans-serif-bold"
-                        android:text="Main Library • 2m"
+                        android:text="Main Library"
                         android:textColor="@color/brand_navy"
                         android:textSize="12sp" />
                 </LinearLayout>
@@ -457,6 +457,53 @@
                         android:text="Tomorrow, 5:00 PM"
                         android:textColor="@color/brand_navy"
                         android:textSize="12sp" />
+                </LinearLayout>
+
+                <!-- Remaining / Overdue Status Row -->
+                <LinearLayout
+                    android:id="@+id/layoutDetailTimeRemaining"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:orientation="vertical"
+                    android:visibility="gone"
+                    tools:visibility="visible">
+
+                    <View
+                        android:layout_width="match_parent"
+                        android:layout_height="1dp"
+                        android:layout_marginTop="8dp"
+                        android:layout_marginBottom="8dp"
+                        android:background="@color/border_light" />
+
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:gravity="center_vertical"
+                        android:orientation="horizontal">
+
+                        <TextView
+                            android:layout_width="0dp"
+                            android:layout_height="wrap_content"
+                            android:layout_weight="1"
+                            android:fontFamily="sans-serif"
+                            android:text="Time Remaining"
+                            android:textColor="@color/brand_slate"
+                            android:textSize="12sp" />
+
+                        <TextView
+                            android:id="@+id/tvDetailTimeRemaining"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:background="@drawable/bg_badge_borrowed"
+                            android:fontFamily="sans-serif-bold"
+                            android:paddingStart="8dp"
+                            android:paddingTop="2dp"
+                            android:paddingEnd="8dp"
+                            android:paddingBottom="2dp"
+                            android:text="Due in 4h"
+                            android:textColor="@color/status_borrowed_text"
+                            android:textSize="11sp" />
+                    </LinearLayout>
                 </LinearLayout>
 
                 <View

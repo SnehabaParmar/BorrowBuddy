@@ -7,6 +7,7 @@ import com.borrowbuddy.app.model.ExchangeStatus
 import com.borrowbuddy.app.model.ExchangeType
 import com.borrowbuddy.app.ui.HandoverVerificationMethod
 import com.borrowbuddy.app.ui.HandoverVerificationResult
+import com.borrowbuddy.app.util.TimeManagementHelper
 import com.google.firebase.Timestamp
 import org.junit.Assert.*
 import org.junit.Before
@@ -874,5 +875,508 @@ class ExchangeRepositoryTest {
         val parsed = ExchangeRepository.mapToExchangeItem("ex_no_pin", dataWithoutPin, "uid_borrower")
         assertNotNull(parsed)
         assertEquals("", parsed?.pin)
+    }
+
+    @Test
+    fun testTimestampFields_serializationDeserializationAndLegacyCompatibility() {
+        val requestedDuration = 4L * TimeManagementHelper.MILLIS_PER_HOUR
+        val created = 1733100000000L
+        val updated = 1733103600000L
+
+        val withDuration = ExchangeItem(
+            id = "ex_ts_1",
+            itemId = "item_calc",
+            type = ExchangeType.BORROW,
+            title = "Casio Calculator",
+            ownerName = "Owner",
+            ownerUid = "uid_owner",
+            borrowerName = "Borrower",
+            borrowerUid = "uid_borrower",
+            pickupSpot = "Main Library",
+            duration = "A Few Hours",
+            requestDate = "Just now",
+            status = ExchangeStatus.AWAITING_RESPONSE,
+            requestedDurationMillis = requestedDuration
+        )
+        val serialized = ExchangeRepository.exchangeToMap(
+            item = withDuration,
+            createdAtMillis = created,
+            updatedAtMillis = updated
+        )
+        assertEquals(requestedDuration, serialized["requestedDurationMillis"])
+        assertEquals(created, serialized["createdAt"])
+        assertEquals(updated, serialized["updatedAt"])
+
+        val roundTrip = ExchangeRepository.mapToExchangeItem("ex_ts_1", serialized, "uid_borrower")
+        assertNotNull(roundTrip)
+        assertEquals(requestedDuration, roundTrip?.requestedDurationMillis)
+        assertEquals(created, roundTrip?.createdAtMillis)
+        assertEquals(updated, roundTrip?.updatedAtMillis)
+
+        // Legacy documents without numeric timestamps or with malformed fields parse safely to null
+        val legacyMap = mapOf<String, Any>(
+            "itemId" to "item_legacy",
+            "title" to "Legacy Tripod",
+            "ownerUid" to "uid_owner",
+            "borrowerUid" to "uid_borrower",
+            "status" to "BORROWED",
+            "currentStepIndex" to 4
+        )
+        val legacyParsed = ExchangeRepository.mapToExchangeItem("ex_legacy", legacyMap, "uid_borrower")
+        assertNotNull(legacyParsed)
+        assertNull(legacyParsed?.requestedDurationMillis)
+        assertNull(legacyParsed?.createdAtMillis)
+        assertNull(legacyParsed?.updatedAtMillis)
+
+        val malformedMap = mapOf<String, Any>(
+            "itemId" to "item_bad",
+            "title" to "Malformed Item",
+            "ownerUid" to "uid_owner",
+            "borrowerUid" to "uid_borrower",
+            "status" to "BORROWED",
+            "requestedDurationMillis" to "6 hours",
+            "createdAt" to -50L,
+            "updatedAt" to Double.NaN
+        )
+        val malformedParsed = ExchangeRepository.mapToExchangeItem("ex_bad", malformedMap, "uid_borrower")
+        assertNotNull(malformedParsed)
+        assertNull(malformedParsed?.requestedDurationMillis)
+        assertNull(malformedParsed?.createdAtMillis)
+        assertNull(malformedParsed?.updatedAtMillis)
+
+        // Null requestedDurationMillis must not write empty/zero field to Firestore map
+        val legacyMapSerialized = ExchangeRepository.exchangeToMap(legacyParsed!!)
+        assertFalse(legacyMapSerialized.containsKey("requestedDurationMillis"))
+    }
+
+    @Test
+    fun testValidateRequestedBorrowDuration_enforcesAllListingDurationPolicies() {
+        val hour = TimeManagementHelper.MILLIS_PER_HOUR
+        val day = TimeManagementHelper.MILLIS_PER_DAY
+
+        // A Few Hours -> 6h max
+        assertNull(ExchangeRepository.validateRequestedBorrowDuration("A Few Hours", 6L * hour))
+        assertNotNull(ExchangeRepository.validateRequestedBorrowDuration("A Few Hours", 6L * hour + 1L))
+
+        // 1 Day -> 24h max
+        assertNull(ExchangeRepository.validateRequestedBorrowDuration("1 Day", 1L * day))
+        assertNotNull(ExchangeRepository.validateRequestedBorrowDuration("1 Day", 1L * day + 1L))
+
+        // Up to 2 days & alias "2 Days" -> 48h max
+        assertNull(ExchangeRepository.validateRequestedBorrowDuration("Up to 2 days", 2L * day))
+        assertNull(ExchangeRepository.validateRequestedBorrowDuration("2 Days", 2L * day))
+        assertNotNull(ExchangeRepository.validateRequestedBorrowDuration("2 Days", 2L * day + 1L))
+
+        // Up to 3 days & alias "3 Days" -> 72h max
+        assertNull(ExchangeRepository.validateRequestedBorrowDuration("Up to 3 days", 3L * day))
+        assertNull(ExchangeRepository.validateRequestedBorrowDuration("3 Days", 3L * day))
+        assertNotNull(ExchangeRepository.validateRequestedBorrowDuration("Up to 3 days", 3L * day + 1L))
+
+        // 1 Week -> 7d max
+        assertNull(ExchangeRepository.validateRequestedBorrowDuration("1 Week", 7L * day))
+        assertNotNull(ExchangeRepository.validateRequestedBorrowDuration("1 Week", 7L * day + 1L))
+
+        // Flexible -> any valid positive duration allowed; null/zero/negative still rejected
+        assertNull(ExchangeRepository.validateRequestedBorrowDuration("Flexible", 2L * hour))
+        assertNull(ExchangeRepository.validateRequestedBorrowDuration("Flexible", 30L * day))
+        assertNotNull(ExchangeRepository.validateRequestedBorrowDuration("Flexible", null))
+        assertNotNull(ExchangeRepository.validateRequestedBorrowDuration("Flexible", 0L))
+        assertNotNull(ExchangeRepository.validateRequestedBorrowDuration("Flexible", -1000L))
+
+        // Invalid / null / zero / negative / unknown policy rejected
+        assertNotNull(ExchangeRepository.validateRequestedBorrowDuration("1 Day", null))
+        assertNotNull(ExchangeRepository.validateRequestedBorrowDuration("1 Day", 0L))
+        assertNotNull(ExchangeRepository.validateRequestedBorrowDuration("1 Day", -hour))
+        assertNotNull(ExchangeRepository.validateRequestedBorrowDuration("Unknown Policy", hour))
+        assertNotNull(ExchangeRepository.validateRequestedBorrowDuration("", hour))
+    }
+
+    @Test
+    fun testAddBorrowRequest_validatesExplicitDurationAndPreservesLegacyNullCallers() {
+        ExchangeRepository.clearSession()
+        val item = CampusItem(
+            id = "duration_guard_item",
+            title = "Lab Multimeter",
+            category = "LAB",
+            pickupSpot = "NRS Lab",
+            maxDuration = "A Few Hours",
+            ownerUid = "uid_owner"
+        )
+
+        // Excessive duration (> 6h) rejected without adding exchange
+        var excessiveSuccess = true
+        var excessiveErr: String? = null
+        ExchangeRepository.addBorrowRequest(
+            item = item,
+            returnTime = "Tomorrow, 12:00 PM",
+            borrowerNote = "Too long",
+            pin = "1234",
+            requestedDurationMillis = 12L * TimeManagementHelper.MILLIS_PER_HOUR
+        ) { success, err ->
+            excessiveSuccess = success
+            excessiveErr = err
+        }
+        assertFalse(excessiveSuccess)
+        assertNotNull(excessiveErr)
+        assertTrue(ExchangeRepository.getAll().none { it.itemId == "duration_guard_item" })
+
+        // Zero duration rejected without adding exchange
+        var zeroSuccess = true
+        ExchangeRepository.addBorrowRequest(
+            item = item,
+            returnTime = "Invalid",
+            borrowerNote = "",
+            pin = "1234",
+            requestedDurationMillis = 0L
+        ) { success, _ -> zeroSuccess = success }
+        assertFalse(zeroSuccess)
+        assertTrue(ExchangeRepository.getAll().none { it.itemId == "duration_guard_item" })
+
+        // Valid 4h duration accepted & stored
+        var validSuccess = false
+        val validReq = ExchangeRepository.addBorrowRequest(
+            item = item,
+            returnTime = "4 hours after handover",
+            borrowerNote = "Practical exam",
+            pin = "5678",
+            requestedDurationMillis = 4L * TimeManagementHelper.MILLIS_PER_HOUR
+        ) { success, _ -> validSuccess = success }
+        assertTrue(validSuccess)
+        val stored = ExchangeRepository.findById(validReq.id)
+        assertNotNull(stored)
+        assertEquals(4L * TimeManagementHelper.MILLIS_PER_HOUR, stored?.requestedDurationMillis)
+        assertNotNull(stored?.createdAtMillis)
+        assertNotNull(stored?.updatedAtMillis)
+
+        ExchangeRepository.clearSession()
+    }
+
+    @Test
+    fun testEffectiveDeadline_startsAtHandoverAndHandlesDelayedHandoverAndOverflow() {
+        val tRequest = 1733100000000L
+        val delayMillis = 5L * TimeManagementHelper.MILLIS_PER_HOUR
+        val tHandover = tRequest + delayMillis
+        val durationMillis = 6L * TimeManagementHelper.MILLIS_PER_HOUR
+
+        // Before handover (AWAITING_RESPONSE / HANDOVER_PENDING): no deadline yet
+        val pendingExchange = ExchangeItem(
+            id = "ex_delay",
+            itemId = "item_1",
+            type = ExchangeType.BORROW,
+            title = "HDMI Cable",
+            ownerName = "Owner",
+            borrowerName = "Borrower",
+            pickupSpot = "Main Library",
+            duration = "A Few Hours",
+            requestDate = "Just now",
+            status = ExchangeStatus.HANDOVER_PENDING,
+            requestedDurationMillis = durationMillis,
+            createdAtMillis = tRequest,
+            updatedAtMillis = tRequest + TimeManagementHelper.MILLIS_PER_HOUR
+        )
+        assertNull(ExchangeRepository.resolveHandoverAtMillis(pendingExchange))
+        assertNull(ExchangeRepository.calculateEffectiveDueAtMillis(pendingExchange))
+        assertEquals(
+            ExchangeStatus.HANDOVER_PENDING,
+            ExchangeRepository.resolveEffectiveStatus(pendingExchange, tRequest + 24L * TimeManagementHelper.MILLIS_PER_HOUR)
+        )
+
+        // Confirmed handover 5h after request -> clock starts at tHandover, NOT tRequest
+        val borrowedExchange = pendingExchange.copy(
+            status = ExchangeStatus.BORROWED,
+            currentStepIndex = 4,
+            updatedAtMillis = tHandover
+        )
+        val expectedDue = tHandover + durationMillis
+        assertEquals(tHandover, ExchangeRepository.resolveHandoverAtMillis(borrowedExchange))
+        assertEquals(expectedDue, ExchangeRepository.calculateEffectiveDueAtMillis(borrowedExchange))
+
+        // At tRequest + durationMillis (+5h behind handover-based due), item MUST still be BORROWED
+        assertEquals(
+            ExchangeStatus.BORROWED,
+            ExchangeRepository.resolveEffectiveStatus(borrowedExchange, tRequest + durationMillis)
+        )
+
+        // Just before handover + durationMillis -> BORROWED
+        assertEquals(ExchangeStatus.BORROWED, ExchangeRepository.resolveEffectiveStatus(borrowedExchange, expectedDue - 1L))
+        // Exactly at deadline and past deadline -> derived OVERDUE
+        assertEquals(ExchangeStatus.OVERDUE, ExchangeRepository.resolveEffectiveStatus(borrowedExchange, expectedDue))
+        assertEquals(ExchangeStatus.OVERDUE, ExchangeRepository.resolveEffectiveStatus(borrowedExchange, expectedDue + 1L))
+
+        // Arithmetic overflow protection returns null and keeps BORROWED safely
+        val overflowExchange = borrowedExchange.copy(
+            updatedAtMillis = Long.MAX_VALUE - 1000L,
+            requestedDurationMillis = 10_000L
+        )
+        assertNull(ExchangeRepository.calculateEffectiveDueAtMillis(overflowExchange))
+        assertEquals(ExchangeStatus.BORROWED, ExchangeRepository.resolveEffectiveStatus(overflowExchange, Long.MAX_VALUE))
+    }
+
+    @Test
+    fun testResolveEffectiveStatus_preservesNonBorrowedStatusesStoredOverdueAndLegacyExchanges() {
+        val pastHandover = 1733000000000L
+        val oneDay = TimeManagementHelper.MILLIS_PER_DAY
+        val farFutureNow = pastHandover + 10L * oneDay
+
+        val unchangedStatuses = listOf(
+            ExchangeStatus.AWAITING_RESPONSE,
+            ExchangeStatus.ACCEPTED,
+            ExchangeStatus.HANDOVER_PENDING,
+            ExchangeStatus.RETURN_PENDING,
+            ExchangeStatus.RETURNED,
+            ExchangeStatus.COMPLETED,
+            ExchangeStatus.DECLINED,
+            ExchangeStatus.CANCELLED
+        )
+        for (status in unchangedStatuses) {
+            val exchange = ExchangeItem(
+                id = "ex_status_${status.name}",
+                itemId = "item_1",
+                type = ExchangeType.BORROW,
+                title = "Tripod",
+                ownerName = "Owner",
+                borrowerName = "Borrower",
+                pickupSpot = "Main Library",
+                duration = "1 Day",
+                requestDate = "Just now",
+                status = status,
+                requestedDurationMillis = oneDay,
+                createdAtMillis = pastHandover,
+                updatedAtMillis = pastHandover
+            )
+            assertEquals(
+                "Status $status must not be overwritten by overdue check",
+                status,
+                ExchangeRepository.resolveEffectiveStatus(exchange, farFutureNow)
+            )
+        }
+
+        // Stored OVERDUE remains OVERDUE even without numeric timestamps
+        val storedOverdueLegacy = ExchangeItem(
+            id = "ex_stored_overdue",
+            itemId = "item_1",
+            type = ExchangeType.BORROW,
+            title = "Legacy Overdue",
+            ownerName = "Owner",
+            borrowerName = "Borrower",
+            pickupSpot = "Main Library",
+            duration = "1 Day",
+            requestDate = "10 Nov 2026",
+            status = ExchangeStatus.OVERDUE
+        )
+        assertEquals(ExchangeStatus.OVERDUE, ExchangeRepository.resolveEffectiveStatus(storedOverdueLegacy, pastHandover))
+
+        // Legacy BORROWED exchanges missing timestamps/durations are never falsely marked OVERDUE
+        val legacyNoTimestamps = ExchangeItem(
+            id = "ex_legacy_no_ts",
+            itemId = "item_1",
+            type = ExchangeType.BORROW,
+            title = "Legacy Borrowed",
+            ownerName = "Owner",
+            borrowerName = "Borrower",
+            pickupSpot = "Main Library",
+            duration = "1 Day",
+            requestDate = "Yesterday",
+            status = ExchangeStatus.BORROWED
+        )
+        assertEquals(ExchangeStatus.BORROWED, ExchangeRepository.resolveEffectiveStatus(legacyNoTimestamps, farFutureNow))
+
+        val legacyMissingDurationOnly = legacyNoTimestamps.copy(updatedAtMillis = pastHandover)
+        assertEquals(ExchangeStatus.BORROWED, ExchangeRepository.resolveEffectiveStatus(legacyMissingDurationOnly, farFutureNow))
+    }
+
+    @Test
+    fun testRepositoryReads_applyEffectiveOverdueStatusAndAllowReturnWithoutMutatingUnderlyingStorage() {
+        ExchangeRepository.clearSession()
+        val item = CampusItem(
+            id = "overdue_read_item",
+            title = "Casio ClassWiz",
+            category = "TECH",
+            pickupSpot = "Main Library",
+            maxDuration = "A Few Hours",
+            ownerUid = "uid_owner"
+        )
+        val fourHours = 4L * TimeManagementHelper.MILLIS_PER_HOUR
+        val req = ExchangeRepository.addBorrowRequest(
+            item = item,
+            returnTime = "Within 4 hours of pickup",
+            borrowerNote = "Math quiz",
+            pin = "4321",
+            requestedDurationMillis = fourHours
+        )
+        ExchangeRepository.acceptRequest(req.id)
+        ExchangeRepository.confirmHandoverWithVerification(req.id, "4321", HandoverVerificationMethod.QR_SCAN)
+
+        val handedOver = ExchangeRepository.findById(req.id)!!
+        val handoverAt = handedOver.updatedAtMillis!!
+        val dueAt = handoverAt + fourHours
+
+        // Before deadline -> BORROWED across getBorrowItems, getAll, and findById
+        assertEquals(ExchangeStatus.BORROWED, ExchangeRepository.findById(req.id, dueAt - 1L)?.status)
+        assertEquals(ExchangeStatus.BORROWED, ExchangeRepository.getBorrowItems(dueAt - 1L).first { it.id == req.id }.status)
+        assertEquals(ExchangeStatus.BORROWED, ExchangeRepository.getAll(dueAt - 1L).first { it.id == req.id }.status)
+
+        // Exactly at deadline & past deadline -> effectively OVERDUE on reads
+        assertEquals(ExchangeStatus.OVERDUE, ExchangeRepository.findById(req.id, dueAt)?.status)
+        assertEquals(ExchangeStatus.OVERDUE, ExchangeRepository.findById(req.id, dueAt + 60_000L)?.status)
+        assertEquals(ExchangeStatus.OVERDUE, ExchangeRepository.getBorrowItems(dueAt + 60_000L).first { it.id == req.id }.status)
+        assertEquals(ExchangeStatus.OVERDUE, ExchangeRepository.getAll(dueAt + 60_000L).first { it.id == req.id }.status)
+
+        // Evaluating at an earlier clock still observes BORROWED (no forced stored status overwrite)
+        assertEquals(ExchangeStatus.BORROWED, ExchangeRepository.findById(req.id, handoverAt + 1_000L)?.status)
+
+        // Borrower can initiate return when effectively OVERDUE, transitioning cleanly to RETURN_PENDING
+        var returnSuccess = false
+        ExchangeRepository.initiateReturn(req.id) { success, _ -> returnSuccess = success }
+        assertTrue(returnSuccess)
+        assertEquals(ExchangeStatus.RETURN_PENDING, ExchangeRepository.findById(req.id, dueAt + TimeManagementHelper.MILLIS_PER_DAY)?.status)
+
+        ExchangeRepository.clearSession()
+    }
+
+    @Test
+    fun testAddBorrowRequest_rejectsPausedUpcomingExpiredAndLentOutListings() {
+        ExchangeRepository.clearSession()
+        val now = System.currentTimeMillis()
+
+        val pausedItem = CampusItem(
+            id = "guard_paused_item",
+            title = "Paused Tripod",
+            ownerUid = "uid_owner",
+            isAvailable = false
+        )
+        var pausedSuccess = true
+        var pausedError: String? = null
+        ExchangeRepository.addBorrowRequest(pausedItem, "2 hours after pickup", "", "1234") { ok, err ->
+            pausedSuccess = ok
+            pausedError = err
+        }
+        assertFalse(pausedSuccess)
+        assertTrue(pausedError?.contains("paused", ignoreCase = true) == true)
+        assertTrue(ExchangeRepository.getAll().none { it.itemId == pausedItem.id })
+
+        val upcomingItem = CampusItem(
+            id = "guard_upcoming_item",
+            title = "Upcoming Microscope",
+            ownerUid = "uid_owner",
+            isAvailable = true,
+            availabilityMode = CampusItem.AVAILABILITY_MODE_TIME_WINDOW,
+            availableFromMillis = now + 2L * TimeManagementHelper.MILLIS_PER_HOUR,
+            availableUntilMillis = now + 6L * TimeManagementHelper.MILLIS_PER_HOUR
+        )
+        var upcomingSuccess = true
+        var upcomingError: String? = null
+        ExchangeRepository.addBorrowRequest(upcomingItem, "2 hours after pickup", "", "1234") { ok, err ->
+            upcomingSuccess = ok
+            upcomingError = err
+        }
+        assertFalse(upcomingSuccess)
+        assertTrue(upcomingError?.contains("Available from", ignoreCase = true) == true)
+        assertTrue(ExchangeRepository.getAll().none { it.itemId == upcomingItem.id })
+
+        val expiredItem = CampusItem(
+            id = "guard_expired_item",
+            title = "Expired Clicker",
+            ownerUid = "uid_owner",
+            isAvailable = true,
+            availabilityMode = CampusItem.AVAILABILITY_MODE_DATE_RANGE,
+            availableFromMillis = now - 3L * TimeManagementHelper.MILLIS_PER_DAY,
+            availableUntilMillis = now - TimeManagementHelper.MILLIS_PER_HOUR
+        )
+        var expiredSuccess = true
+        var expiredError: String? = null
+        ExchangeRepository.addBorrowRequest(expiredItem, "2 hours after pickup", "", "1234") { ok, err ->
+            expiredSuccess = ok
+            expiredError = err
+        }
+        assertFalse(expiredSuccess)
+        assertTrue(expiredError?.contains("ended", ignoreCase = true) == true)
+        assertTrue(ExchangeRepository.getAll().none { it.itemId == expiredItem.id })
+
+        // Item held by an active exchange rejects new borrow requests even if item.isAvailable is stale/true
+        val activeBorrowable = CampusItem(
+            id = "guard_lent_item",
+            title = "DSLR Camera",
+            ownerUid = "uid_owner",
+            isAvailable = true
+        )
+        val firstReq = ExchangeRepository.addBorrowRequest(activeBorrowable, "1 day after pickup", "", "1111")
+        ExchangeRepository.acceptRequest(firstReq.id)
+        assertFalse(ExchangeRepository.isItemAvailable(activeBorrowable.id))
+
+        var lentSuccess = true
+        var lentError: String? = null
+        ExchangeRepository.addBorrowRequest(activeBorrowable, "1 day after pickup", "", "2222") { ok, err ->
+            lentSuccess = ok
+            lentError = err
+        }
+        assertFalse(lentSuccess)
+        assertTrue(lentError?.contains("lent out", ignoreCase = true) == true)
+        assertEquals(1, ExchangeRepository.getAll().count { it.itemId == activeBorrowable.id })
+
+        ExchangeRepository.clearSession()
+    }
+
+    @Test
+    fun testExistingAcceptedExchange_continuesNormallyWhenOwnerLaterPausesOrWindowEnds() {
+        ExchangeRepository.clearSession()
+        val start = System.currentTimeMillis() - TimeManagementHelper.MILLIS_PER_HOUR
+        val end = System.currentTimeMillis() + TimeManagementHelper.MILLIS_PER_HOUR
+        val item = CampusItem(
+            id = "lifecycle_pause_item",
+            title = "Oscilloscope Probe",
+            ownerUid = "uid_owner",
+            isAvailable = true,
+            availabilityMode = CampusItem.AVAILABILITY_MODE_TIME_WINDOW,
+            availableFromMillis = start,
+            availableUntilMillis = end
+        )
+
+        val req = ExchangeRepository.addBorrowRequest(
+            item = item,
+            returnTime = "Within 4 hours of pickup",
+            borrowerNote = "Circuits lab",
+            pin = "7890",
+            requestedDurationMillis = 4L * TimeManagementHelper.MILLIS_PER_HOUR
+        )
+        var acceptOk = false
+        ExchangeRepository.acceptRequest(req.id) { ok, _ -> acceptOk = ok }
+        assertTrue(acceptOk)
+        assertFalse(ExchangeRepository.isItemAvailable(item.id))
+
+        // Even if the item record is later paused/unavailable or its window expires, active exchange
+        // continues normally through handover, return initiation, and return confirmation.
+        val pausedExpiredSnapshot = item.copy(
+            isAvailable = false,
+            availableUntilMillis = System.currentTimeMillis() - 1_000L
+        )
+        assertEquals(
+            com.borrowbuddy.app.util.ListingAvailabilityStatus.LENT_OUT,
+            com.borrowbuddy.app.model.ItemRepository.evaluateAvailability(
+                pausedExpiredSnapshot,
+                hasActiveExchange = !ExchangeRepository.isItemAvailable(pausedExpiredSnapshot.id),
+                nowMillis = System.currentTimeMillis()
+            )
+        )
+
+        var handoverOk = false
+        ExchangeRepository.confirmHandoverWithVerification(req.id, "7890", HandoverVerificationMethod.MANUAL_OTP) { ok, _ ->
+            handoverOk = ok
+        }
+        assertTrue(handoverOk)
+        assertEquals(ExchangeStatus.BORROWED, ExchangeRepository.findById(req.id)?.status)
+
+        var returnInitOk = false
+        ExchangeRepository.initiateReturn(req.id) { ok, _ -> returnInitOk = ok }
+        assertTrue(returnInitOk)
+        assertEquals(ExchangeStatus.RETURN_PENDING, ExchangeRepository.findById(req.id)?.status)
+
+        var returnConfirmOk = false
+        ExchangeRepository.confirmReturn(req.id) { ok, _ -> returnConfirmOk = ok }
+        assertTrue(returnConfirmOk)
+        assertEquals(ExchangeStatus.COMPLETED, ExchangeRepository.findById(req.id)?.status)
+        assertTrue(ExchangeRepository.isItemAvailable(item.id))
+
+        ExchangeRepository.clearSession()
     }
 }
