@@ -16,6 +16,8 @@ class TrendingItemAdapter(
     private val onItemClick: (CampusItem) -> Unit
 ) : RecyclerView.Adapter<TrendingItemAdapter.TrendingViewHolder>() {
 
+    private val distanceLabelStore = TransientDistanceLabelStore()
+
     inner class TrendingViewHolder(val binding: ItemTrendingCardBinding) :
         RecyclerView.ViewHolder(binding.root)
 
@@ -34,7 +36,7 @@ class TrendingItemAdapter(
 
         with(holder.binding) {
             tvTrendingTitle.text = item.title
-            tvTrendingSpot.text = item.pickupSpot
+            tvTrendingSpot.text = distanceLabelStore.formatSpotForItem(item)
 
             val firstName = item.ownerName.split(" ").firstOrNull() ?: item.ownerName
             tvTrendingOwnerName.text = firstName
@@ -117,6 +119,24 @@ class TrendingItemAdapter(
 
     fun updateList(newItems: List<CampusItem>) {
         items = newItems
+        distanceLabelStore.retainActiveItems(newItems)
         notifyDataSetChanged()
+    }
+
+    /**
+     * Replaces the transient per-item distance labels displayed on trending cards without modifying
+     * any [CampusItem]. Only valid labels belonging to items currently in the adapter are kept.
+     */
+    fun updateDistanceLabels(newLabels: Map<String, String?>) {
+        distanceLabelStore.updateLabels(newLabels, items)
+        notifyDataSetChanged()
+    }
+
+    internal fun formatPickupSpotForDisplay(item: CampusItem): String {
+        return distanceLabelStore.formatSpotForItem(item)
+    }
+
+    internal fun getDistanceLabelsSnapshot(): Map<String, String> {
+        return distanceLabelStore.snapshot()
     }
 }

@@ -131,7 +131,7 @@ class ItemDetailBottomSheetFragment(
             }
 
             // Section 4: Pickup & Settlement Info
-            tvDetailSpot.text = item.pickupSpot
+            tvDetailSpot.text = com.borrowbuddy.app.util.CampusLocationResolver.sanitizePickupSpotForDisplay(item.pickupSpot)
 
             if (item.isFree) {
                 tvSettlementNote.text = "Free Peer Lending (₹0) — Free for students. No platform fees or deposit required."
