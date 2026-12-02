@@ -14,7 +14,7 @@ data class CampusItem(
     val category: String = "TECH", // TECH, BOOKS, LAB, EVENT, STATIONERY, SPORTS, BUSINESS, CAMPUS
     val priceLabel: String = "FREE", // "FREE" or "₹20/day"
     val isFree: Boolean = true,
-    val pickupSpot: String = "Main Library • 2m",
+    val pickupSpot: String = "Main Library",
     val ownerName: String = "Priya Patel",
     val ownerUid: String = "",
     val rating: String = "★ 5.0",
@@ -30,7 +30,8 @@ data class CampusItem(
     val ownerCourse: String = "IMSc.IT Sem 4",
     val createdAt: Long = System.currentTimeMillis(),
     val isAvailable: Boolean = true,
-    val updatedAt: Long = createdAt
+    val updatedAt: Long = createdAt,
+    val pickupLocationId: String? = null
 ) : Serializable {
 
     /**

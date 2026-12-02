@@ -116,7 +116,7 @@ object ItemRepository {
             emptyList()
         }
 
-        return hashMapOf(
+        val map = hashMapOf<String, Any>(
             "title" to item.title,
             "description" to item.description,
             "category" to item.category,
@@ -139,6 +139,10 @@ object ItemRepository {
             "createdAt" to item.createdAt,
             "updatedAt" to item.updatedAt
         )
+        item.pickupLocationId?.trim()?.takeIf { it.isNotEmpty() }?.let { trimmedLocationId ->
+            map["pickupLocationId"] = trimmedLocationId
+        }
+        return map
     }
 
     /**
@@ -259,7 +263,8 @@ object ItemRepository {
             ownerCourse = ownerCourse,
             createdAt = createdAt,
             isAvailable = isAvailable,
-            updatedAt = updatedAt
+            updatedAt = updatedAt,
+            pickupLocationId = pickupLocationId
         )
     }
 

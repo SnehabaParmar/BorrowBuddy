@@ -7,6 +7,8 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
 import android.view.View
+import android.widget.ArrayAdapter
+import android.widget.Filter
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
@@ -15,8 +17,11 @@ import androidx.recyclerview.widget.LinearLayoutManager
 import com.borrowbuddy.app.adapter.SelectedPhotoAdapter
 import com.borrowbuddy.app.databinding.ActivityListItemBinding
 import com.borrowbuddy.app.model.CampusItem
+import com.borrowbuddy.app.model.CampusPickupLocation
 import com.borrowbuddy.app.model.ItemRepository
+import com.borrowbuddy.app.model.LocationVerificationStatus
 import com.borrowbuddy.app.model.StudentProfileRepository
+import com.borrowbuddy.app.util.CampusPickupLocationDirectory
 import com.borrowbuddy.app.util.CloudinaryConfig
 import com.borrowbuddy.app.util.CloudinaryUploader
 import com.borrowbuddy.app.util.ItemPhotoHelper
@@ -56,6 +61,10 @@ class ListItemActivity : AppCompatActivity() {
             }
         }
 
+    // Pickup Location Selector State (sourced strictly from CampusPickupLocationDirectory)
+    private val pickupLocations: List<CampusPickupLocation> = availablePickupLocations()
+    private var selectedPickupLocation: CampusPickupLocation? = null
+
     // Availability State
     private var availDateStr = "Today"
     private var availStartTimeStr = "9:00 AM"
@@ -72,13 +81,71 @@ class ListItemActivity : AppCompatActivity() {
         setupPhotoPicker()
         setupPricingToggle()
         setupAvailabilityControls()
+        setupPickupLocationSelector(savedInstanceState?.getString(STATE_SELECTED_PICKUP_LOCATION_ID))
         setupPublishAction()
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        selectedPickupLocation?.id?.let { locationId ->
+            outState.putString(STATE_SELECTED_PICKUP_LOCATION_ID, locationId)
+        }
     }
 
     private fun setupHeader() {
         binding.btnBack.setOnClickListener {
             finish()
         }
+    }
+
+    private fun setupPickupLocationSelector(restoredLocationId: String?) {
+        val locationNames = pickupLocations.map { it.name }
+        val adapter = object : ArrayAdapter<String>(
+            this,
+            android.R.layout.simple_list_item_1,
+            locationNames
+        ) {
+            private val noOpFilter = object : Filter() {
+                override fun performFiltering(constraint: CharSequence?): FilterResults {
+                    return FilterResults().apply {
+                        values = locationNames
+                        count = locationNames.size
+                    }
+                }
+
+                override fun publishResults(constraint: CharSequence?, results: FilterResults?) {
+                    notifyDataSetChanged()
+                }
+            }
+
+            override fun getFilter(): Filter = noOpFilter
+        }
+
+        binding.actvLendingLocation.apply {
+            keyListener = null
+            setAdapter(adapter)
+            setOnClickListener { showDropDown() }
+            setOnItemClickListener { _, _, position, _ ->
+                val chosen = pickupLocations.getOrNull(position)
+                val validated = CampusPickupLocationDirectory.getLocationById(chosen?.id)
+                selectedPickupLocation = validated
+                if (validated == null) {
+                    setText("", false)
+                    binding.tilLendingLocation.error = "Please select a valid campus pickup location"
+                } else {
+                    setText(validated.name, false)
+                    binding.tilLendingLocation.error = null
+                }
+                binding.tvLocationVerificationNote.text = buildVerificationDisclosure(validated)
+            }
+        }
+
+        val restored = CampusPickupLocationDirectory.getLocationById(restoredLocationId)
+        if (restored != null) {
+            selectedPickupLocation = restored
+            binding.actvLendingLocation.setText(restored.name, false)
+        }
+        binding.tvLocationVerificationNote.text = buildVerificationDisclosure(selectedPickupLocation)
     }
 
     private fun setupPhotoPicker() {
@@ -218,7 +285,8 @@ class ListItemActivity : AppCompatActivity() {
 
     private fun handlePublish() {
         val itemName = binding.etItemName.text?.toString()?.trim().orEmpty()
-        val location = binding.etLendingLocation.text?.toString()?.trim().orEmpty()
+        val displayedLocationName = binding.actvLendingLocation.text?.toString()?.trim().orEmpty()
+        val validPickupLocation = resolveValidPickupLocation(selectedPickupLocation, displayedLocationName)
         val description = binding.etDescription.text?.toString()?.trim().orEmpty()
         val brandModel = binding.etBrandModel.text?.toString()?.trim().orEmpty()
 
@@ -235,11 +303,16 @@ class ListItemActivity : AppCompatActivity() {
             return
         }
 
-        if (location.isEmpty()) {
-            binding.etLendingLocation.error = "Please specify lending location"
-            binding.etLendingLocation.requestFocus()
+        if (validPickupLocation == null) {
+            selectedPickupLocation = null
+            binding.actvLendingLocation.setText("", false)
+            binding.tvLocationVerificationNote.text = buildVerificationDisclosure(null)
+            binding.tilLendingLocation.error = "Please select a valid campus pickup location"
+            binding.tilLendingLocation.requestFocus()
+            Toast.makeText(this, "Please select a valid campus pickup location", Toast.LENGTH_SHORT).show()
             return
         }
+        binding.tilLendingLocation.error = null
 
         val isPaid = binding.rbPaid.isChecked
         val dailyPriceStr = binding.etDailyPrice.text?.toString()?.trim().orEmpty()
@@ -404,7 +477,7 @@ class ListItemActivity : AppCompatActivity() {
                     category = category,
                     priceLabel = priceLabel,
                     isFree = !isPaid,
-                    pickupSpot = "$location • 2m",
+                    pickupSpot = validPickupLocation.name,
                     ownerName = ownerName,
                     ownerUid = ownerUid,
                     rating = "★ 5.0",
@@ -420,7 +493,8 @@ class ListItemActivity : AppCompatActivity() {
                     ownerCourse = ownerCourse,
                     createdAt = now,
                     isAvailable = true,
-                    updatedAt = now
+                    updatedAt = now,
+                    pickupLocationId = validPickupLocation.id
                 )
 
                 // Write complete item data to Firestore via ItemRepository
@@ -462,6 +536,36 @@ class ListItemActivity : AppCompatActivity() {
                         } catch (_: Exception) {}
                     }
                 }
+            }
+        }
+    }
+
+    companion object {
+        private const val STATE_SELECTED_PICKUP_LOCATION_ID = "state_selected_pickup_location_id"
+
+        internal fun availablePickupLocations(): List<CampusPickupLocation> {
+            return CampusPickupLocationDirectory.getAllLocations()
+        }
+
+        internal fun resolveValidPickupLocation(
+            selected: CampusPickupLocation?,
+            displayedName: String?
+        ): CampusPickupLocation? {
+            val canonical = CampusPickupLocationDirectory.getLocationById(selected?.id) ?: return null
+            val normalizedText = displayedName?.trim().orEmpty()
+            return if (normalizedText == canonical.name) canonical else null
+        }
+
+        internal fun buildVerificationDisclosure(selected: CampusPickupLocation?): String {
+            return when (selected?.verificationStatus) {
+                LocationVerificationStatus.MAP_ESTIMATED ->
+                    "Preliminary map-based campus location (not yet field-verified on-site)."
+                LocationVerificationStatus.FIELD_VERIFIED ->
+                    "Field-verified campus pickup point."
+                LocationVerificationStatus.UNVERIFIED ->
+                    "Location verification pending on-site confirmation."
+                null ->
+                    "Preliminary map-based campus locations (not yet field-verified on-site)."
             }
         }
     }

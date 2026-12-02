@@ -509,4 +509,103 @@ class ItemRepositoryTest {
             ItemRepository.clearSession()
         }
     }
+
+    @Test
+    fun testPickupLocationId_validRoundTripPreservesPickupSpot() {
+        val original = CampusItem(
+            id = "loc_item_1",
+            title = "Digital Multimeter",
+            pickupSpot = "NRS Lab",
+            pickupLocationId = "GU_NRS_LAB"
+        )
+
+        val serialized = ItemRepository.campusItemToMap(original)
+        assertEquals("GU_NRS_LAB", serialized["pickupLocationId"])
+        assertEquals("NRS Lab", serialized["pickupSpot"])
+
+        val deserialized = ItemRepository.mapToCampusItem("loc_item_1", serialized)
+        assertNotNull(deserialized)
+        assertEquals("GU_NRS_LAB", deserialized?.pickupLocationId)
+        assertEquals("NRS Lab", deserialized?.pickupSpot)
+    }
+
+    @Test
+    fun testPickupLocationId_missingInLegacyDocumentDefaultsToNull() {
+        val legacyData = hashMapOf<String, Any>(
+            "title" to "Engineering Drafter"
+        )
+
+        val item = ItemRepository.mapToCampusItem("legacy_doc", legacyData)
+        assertNotNull(item)
+        assertNull(item?.pickupLocationId)
+        assertEquals("Campus Library", item?.pickupSpot)
+    }
+
+    @Test
+    fun testPickupLocationId_nullAndBlankValuesAreOmittedOnWriteAndNullOnRead() {
+        val withNull = CampusItem(id = "i_null", title = "Calculator", pickupLocationId = null)
+        val withEmpty = CampusItem(id = "i_empty", title = "Calculator", pickupLocationId = "")
+        val withSpaces = CampusItem(id = "i_spaces", title = "Calculator", pickupLocationId = "   ")
+
+        assertFalse(ItemRepository.campusItemToMap(withNull).containsKey("pickupLocationId"))
+        assertFalse(ItemRepository.campusItemToMap(withEmpty).containsKey("pickupLocationId"))
+        assertFalse(ItemRepository.campusItemToMap(withSpaces).containsKey("pickupLocationId"))
+
+        @Suppress("UNCHECKED_CAST")
+        val mapWithNullValue = hashMapOf<String, Any?>(
+            "title" to "Calculator",
+            "pickupLocationId" to null
+        ) as Map<String, Any>
+        val mapWithEmptyValue = hashMapOf<String, Any>(
+            "title" to "Calculator",
+            "pickupLocationId" to ""
+        )
+        val mapWithBlankValue = hashMapOf<String, Any>(
+            "title" to "Calculator",
+            "pickupLocationId" to "   "
+        )
+
+        assertNull(ItemRepository.mapToCampusItem("d_null", mapWithNullValue)?.pickupLocationId)
+        assertNull(ItemRepository.mapToCampusItem("d_empty", mapWithEmptyValue)?.pickupLocationId)
+        assertNull(ItemRepository.mapToCampusItem("d_blank", mapWithBlankValue)?.pickupLocationId)
+    }
+
+    @Test
+    fun testPickupLocationId_trimsSurroundingWhitespaceOnWriteAndRead() {
+        val item = CampusItem(
+            id = "trim_doc",
+            title = "Lab Coat",
+            pickupSpot = "Gujarat University — Main Gate",
+            pickupLocationId = "  GU_MAIN_GATE  "
+        )
+
+        val map = ItemRepository.campusItemToMap(item)
+        assertEquals("GU_MAIN_GATE", map["pickupLocationId"])
+
+        val rawMap = hashMapOf<String, Any>(
+            "title" to "Lab Coat",
+            "pickupSpot" to "Gujarat University — Main Gate",
+            "pickupLocationId" to "\t GU_MAIN_GATE \n"
+        )
+        val parsed = ItemRepository.mapToCampusItem("trim_doc", rawMap)
+        assertEquals("GU_MAIN_GATE", parsed?.pickupLocationId)
+        assertEquals("Gujarat University — Main Gate", parsed?.pickupSpot)
+    }
+
+    @Test
+    fun testPickupLocationId_unexpectedFirestoreTypesHandledAsNull() {
+        val invalidTypes = listOf<Any>(12345L, true, listOf("GU_MAIN_GATE"), mapOf("id" to "GU_MAIN_GATE"))
+
+        invalidTypes.forEachIndexed { index, rawValue ->
+            val data = hashMapOf<String, Any>(
+                "title" to "Typed Item $index",
+                "pickupSpot" to "Main Library",
+                "pickupLocationId" to rawValue
+            )
+            val parsed = ItemRepository.mapToCampusItem("bad_type_$index", data)
+            assertNotNull(parsed)
+            assertNull("Expected null pickupLocationId for ${rawValue::class.simpleName}", parsed?.pickupLocationId)
+            assertEquals("Main Library", parsed?.pickupSpot)
+        }
+    }
 }
