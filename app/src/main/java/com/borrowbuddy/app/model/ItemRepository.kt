@@ -13,6 +13,27 @@ import java.util.Date
 import java.util.Locale
 import java.util.concurrent.CopyOnWriteArrayList
 
+enum class OwnerListingBadgeStatus(val label: String) {
+    AVAILABLE("Available"),
+    PAUSED("Paused"),
+    UPCOMING("Upcoming"),
+    EXPIRED("Availability ended"),
+    RESERVED("Reserved"),
+    HANDOVER_IN_PROGRESS("Handover in progress"),
+    LENT_OUT("Currently lent out")
+}
+
+data class OwnerListingUiState(
+    val badgeStatus: OwnerListingBadgeStatus,
+    val badgeLabel: String,
+    val isOwner: Boolean,
+    val showToggleControl: Boolean,
+    val canToggleAvailability: Boolean,
+    val targetIsAvailableOnToggle: Boolean,
+    val toggleButtonText: String,
+    val toggleDisabledReason: String?
+)
+
 /**
  * Central repository managing BorrowBuddy Item Listings in Cloud Firestore.
  *
@@ -265,6 +286,7 @@ object ItemRepository {
         val priceLabel = (data["priceLabel"] as? String)?.ifBlank { "FREE" } ?: "FREE"
         val isFree = (data["isFree"] as? Boolean) ?: (priceLabel.equals("FREE", ignoreCase = true))
         val pickupSpot = (data["pickupSpot"] as? String)?.ifBlank { "Campus Library" } ?: "Campus Library"
+        val pickupLocationId = (data["pickupLocationId"] as? String)?.trim()?.takeIf { it.isNotEmpty() }
         val ownerName = (data["ownerName"] as? String)?.ifBlank { "Student" } ?: "Student"
         val ownerUid = (data["ownerUid"] as? String).orEmpty()
         val rating = (data["rating"] as? String)?.ifBlank { "★ 5.0" } ?: "★ 5.0"
@@ -680,12 +702,162 @@ object ItemRepository {
     }
 
     /**
+     * Resolves the owner management badge and pause/resume UI control state for [item]
+     * at [nowMillis] without mutating Firestore or exchange records.
+     */
+    @JvmOverloads
+    fun resolveOwnerListingUiState(
+        item: CampusItem,
+        currentUid: String?,
+        hasActiveExchange: Boolean = !ExchangeRepository.isItemAvailable(item.id),
+        activeExchangeStatus: ExchangeStatus? = null,
+        nowMillis: Long = System.currentTimeMillis()
+    ): OwnerListingUiState {
+        val resolvedActiveExchangeStatus = activeExchangeStatus ?: if (hasActiveExchange) {
+            ExchangeRepository.getActiveExchangeStatusForItem(item.id, nowMillis)
+        } else {
+            null
+        }
+        val status = evaluateAvailability(
+            item = item,
+            hasActiveExchange = hasActiveExchange,
+            nowMillis = nowMillis
+        )
+        val badgeStatus = when (status) {
+            ListingAvailabilityStatus.AVAILABLE -> OwnerListingBadgeStatus.AVAILABLE
+            ListingAvailabilityStatus.PAUSED -> OwnerListingBadgeStatus.PAUSED
+            ListingAvailabilityStatus.UPCOMING -> OwnerListingBadgeStatus.UPCOMING
+            ListingAvailabilityStatus.EXPIRED -> OwnerListingBadgeStatus.EXPIRED
+            ListingAvailabilityStatus.LENT_OUT -> when (resolvedActiveExchangeStatus) {
+                ExchangeStatus.ACCEPTED -> OwnerListingBadgeStatus.RESERVED
+                ExchangeStatus.HANDOVER_PENDING -> OwnerListingBadgeStatus.HANDOVER_IN_PROGRESS
+                ExchangeStatus.BORROWED,
+                ExchangeStatus.RETURN_PENDING,
+                ExchangeStatus.OVERDUE,
+                null -> OwnerListingBadgeStatus.LENT_OUT
+                else -> OwnerListingBadgeStatus.LENT_OUT
+            }
+        }
+        val cleanUid = currentUid?.trim().orEmpty()
+        val isOwner = item.ownerUid.isNotBlank() && cleanUid.isNotBlank() && item.ownerUid == cleanUid
+        val canToggle = isOwner && !hasActiveExchange
+        val targetIsAvailable = !item.isAvailable
+        val toggleButtonText = when {
+            !isOwner -> "Owner Only"
+            hasActiveExchange -> "Exchange Active"
+            item.isAvailable -> "Pause Listing"
+            else -> "Resume Listing"
+        }
+        val disabledReason = when {
+            !isOwner -> "Only the listing owner can pause or resume this listing"
+            hasActiveExchange -> "Availability cannot be changed while an active exchange is in progress"
+            else -> null
+        }
+
+        return OwnerListingUiState(
+            badgeStatus = badgeStatus,
+            badgeLabel = badgeStatus.label,
+            isOwner = isOwner,
+            showToggleControl = isOwner,
+            canToggleAvailability = canToggle,
+            targetIsAvailableOnToggle = targetIsAvailable,
+            toggleButtonText = toggleButtonText,
+            toggleDisabledReason = disabledReason
+        )
+    }
+
+    /**
+     * Pure Kotlin validation guard for owner-initiated pause/resume operations.
+     * Returns `null` when allowed, or an explicit error message when blocked.
+     */
+    @JvmOverloads
+    internal fun validateOwnerAvailabilityToggle(
+        item: CampusItem,
+        actorUid: String?,
+        hasActiveExchange: Boolean = !ExchangeRepository.isItemAvailable(item.id)
+    ): String? {
+        if (item.id.isBlank()) return "Listing ID is invalid"
+        val cleanActorUid = actorUid?.trim().orEmpty()
+        if (cleanActorUid.isBlank()) return "Authentication required"
+        if (item.ownerUid.isBlank() || item.ownerUid != cleanActorUid) {
+            return "Only the listing owner can pause or resume this listing"
+        }
+        if (hasActiveExchange) {
+            return "Cannot change availability while an active exchange is in progress"
+        }
+        return null
+    }
+
+    /**
+     * Updates an item's `isAvailable` flag for its owner when no active exchange holds it.
+     * Preserves all existing exchange records and scheduled window fields (`availableFromMillis`/`availableUntilMillis`).
+     */
+    @JvmOverloads
+    fun updateItemAvailability(
+        item: CampusItem,
+        isAvailable: Boolean,
+        actorUid: String? = null,
+        onComplete: (Boolean, String?) -> Unit
+    ) {
+        val fs = firestore
+        val resolvedActorUid = actorUid ?: try {
+            auth?.currentUser?.uid
+        } catch (_: Exception) {
+            null
+        } ?: if (fs == null) {
+            StudentProfileRepository.getCurrentUserProfileFast().id
+        } else {
+            null
+        }
+
+        val validationError = validateOwnerAvailabilityToggle(
+            item = item,
+            actorUid = resolvedActorUid,
+            hasActiveExchange = !ExchangeRepository.isItemAvailable(item.id)
+        )
+        if (validationError != null) {
+            onComplete(false, validationError)
+            return
+        }
+
+        if (fs == null) {
+            val now = System.currentTimeMillis()
+            StudentProfileRepository.updateCurrentUserItemAvailability(item.id, isAvailable, now)
+            onComplete(true, null)
+            return
+        }
+
+        updateItemAvailability(item.id, isAvailable, onComplete)
+    }
+
+    /**
      * Updates an item's availability status in Firestore.
      */
     fun updateItemAvailability(itemId: String, isAvailable: Boolean, onComplete: (Boolean, String?) -> Unit) {
+        if (itemId.isBlank()) {
+            onComplete(false, "Listing ID is invalid")
+            return
+        }
+
         val currentUid = try { auth?.currentUser?.uid } catch (_: Exception) { null }
         if (currentUid.isNullOrBlank()) {
             onComplete(false, "Authentication required")
+            return
+        }
+
+        val cachedOwnerItem = StudentProfileRepository.getCurrentUserItems().firstOrNull { it.id == itemId }
+        if (cachedOwnerItem != null) {
+            val validationError = validateOwnerAvailabilityToggle(
+                item = cachedOwnerItem,
+                actorUid = currentUid,
+                hasActiveExchange = !ExchangeRepository.isItemAvailable(itemId)
+            )
+            if (validationError != null) {
+                onComplete(false, validationError)
+                return
+            }
+        } else if (!ExchangeRepository.isItemAvailable(itemId)) {
+            onComplete(false, "Cannot change availability while an active exchange is in progress")
             return
         }
 
@@ -695,14 +867,16 @@ object ItemRepository {
             return
         }
 
+        val now = System.currentTimeMillis()
         val updates = hashMapOf<String, Any>(
             "isAvailable" to isAvailable,
-            "updatedAt" to System.currentTimeMillis()
+            "updatedAt" to now
         )
 
         fs.collection(COLLECTION_ITEMS).document(itemId)
             .set(updates, SetOptions.merge())
             .addOnSuccessListener {
+                StudentProfileRepository.updateCurrentUserItemAvailability(itemId, isAvailable, now)
                 onComplete(true, null)
             }
             .addOnFailureListener { e ->

@@ -4,18 +4,32 @@ import android.net.Uri
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
+import android.widget.TextView
 import androidx.core.content.ContextCompat
 import androidx.recyclerview.widget.RecyclerView
 import com.borrowbuddy.app.R
 import com.borrowbuddy.app.databinding.ItemMyListingGridCardBinding
 import com.borrowbuddy.app.model.CampusItem
-import com.borrowbuddy.app.model.ExchangeRepository
+import com.borrowbuddy.app.model.ItemRepository
+import com.borrowbuddy.app.model.OwnerListingBadgeStatus
+import com.borrowbuddy.app.util.CampusLocationResolver
 import com.borrowbuddy.app.util.ItemPhotoHelper
+import com.google.firebase.auth.FirebaseAuth
 
 class MyListingsAdapter(
     private var items: List<CampusItem>,
+    private val currentUidProvider: () -> String? = {
+        try {
+            FirebaseAuth.getInstance().currentUser?.uid
+        } catch (_: Exception) {
+            null
+        }
+    },
+    private val onToggleAvailability: ((CampusItem) -> Unit)? = null,
     private val onItemClick: (CampusItem) -> Unit
 ) : RecyclerView.Adapter<MyListingsAdapter.ListingViewHolder>() {
+
+    private var updatingItemIds: Set<String> = emptySet()
 
     inner class ListingViewHolder(val binding: ItemMyListingGridCardBinding) :
         RecyclerView.ViewHolder(binding.root)
@@ -36,7 +50,7 @@ class MyListingsAdapter(
         with(holder.binding) {
             tvItemTitle.text = item.title
             tvItemCategoryCondition.text = "${item.category} • ${item.condition}"
-            tvItemSpot.text = item.pickupSpot
+            tvItemSpot.text = CampusLocationResolver.sanitizePickupSpotForDisplay(item.pickupSpot)
             tvItemDuration.text = item.maxDuration
             tvRating.text = item.rating
 
@@ -51,16 +65,28 @@ class MyListingsAdapter(
                 tvPriceBadge.setTextColor(ContextCompat.getColor(context, R.color.white))
             }
 
-            // Availability badge
-            val isAvail = ExchangeRepository.isItemAvailable(item.id)
-            if (isAvail) {
-                tvAvailabilityBadge.text = "Available"
-                tvAvailabilityBadge.setBackgroundResource(R.drawable.bg_badge_free)
-                tvAvailabilityBadge.setTextColor(ContextCompat.getColor(context, R.color.white))
+            // Availability badge & owner Pause/Resume control
+            val uiState = ItemRepository.resolveOwnerListingUiState(
+                item = item,
+                currentUid = currentUidProvider()
+            )
+            applyAvailabilityBadge(tvAvailabilityBadge, uiState.badgeStatus, uiState.badgeLabel)
+
+            val isUpdating = updatingItemIds.contains(item.id)
+            if (uiState.showToggleControl && onToggleAvailability != null) {
+                btnToggleAvailability.visibility = View.VISIBLE
+                val canTap = uiState.canToggleAvailability && !isUpdating
+                btnToggleAvailability.isEnabled = canTap
+                btnToggleAvailability.alpha = if (canTap) 1.0f else 0.55f
+                btnToggleAvailability.text = if (isUpdating) "Updating..." else uiState.toggleButtonText
+                btnToggleAvailability.setOnClickListener {
+                    if (canTap) {
+                        onToggleAvailability.invoke(item)
+                    }
+                }
             } else {
-                tvAvailabilityBadge.text = "Lent Out"
-                tvAvailabilityBadge.setBackgroundResource(R.drawable.bg_badge_active)
-                tvAvailabilityBadge.setTextColor(ContextCompat.getColor(context, R.color.status_active_text))
+                btnToggleAvailability.visibility = View.GONE
+                btnToggleAvailability.setOnClickListener(null)
             }
 
             // Image handling: remote Cloudinary HTTPS via Glide, local on-device file, or category fallback
@@ -81,9 +107,36 @@ class MyListingsAdapter(
 
     override fun getItemCount(): Int = items.size
 
+    fun setUpdatingItemIds(ids: Set<String>) {
+        updatingItemIds = ids.toSet()
+        notifyDataSetChanged()
+    }
+
     fun updateList(newItems: List<CampusItem>) {
         items = newItems
         notifyDataSetChanged()
+    }
+
+    companion object {
+        fun applyAvailabilityBadge(
+            badgeView: TextView,
+            badgeStatus: OwnerListingBadgeStatus,
+            label: String = badgeStatus.label
+        ) {
+            val ctx = badgeView.context
+            val (bgRes, textColorRes) = when (badgeStatus) {
+                OwnerListingBadgeStatus.AVAILABLE -> R.drawable.bg_badge_free to R.color.white
+                OwnerListingBadgeStatus.PAUSED -> R.drawable.bg_badge_completed to R.color.status_completed_text
+                OwnerListingBadgeStatus.UPCOMING -> R.drawable.bg_badge_pending to R.color.status_pending_text
+                OwnerListingBadgeStatus.EXPIRED -> R.drawable.bg_badge_declined to R.color.status_declined_text
+                OwnerListingBadgeStatus.RESERVED -> R.drawable.bg_badge_return to R.color.status_return_text
+                OwnerListingBadgeStatus.HANDOVER_IN_PROGRESS -> R.drawable.bg_badge_return to R.color.status_return_text
+                OwnerListingBadgeStatus.LENT_OUT -> R.drawable.bg_badge_active to R.color.status_active_text
+            }
+            badgeView.text = label
+            badgeView.setBackgroundResource(bgRes)
+            badgeView.setTextColor(ContextCompat.getColor(ctx, textColorRes))
+        }
     }
 
     private fun getFallbackDrawable(item: CampusItem): Int {
