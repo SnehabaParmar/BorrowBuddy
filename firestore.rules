@@ -7,11 +7,73 @@ service cloud.firestore {
     // BorrowBuddy Firestore Security Rules
     // ==========================================
 
+    function currentLegalPolicyVersion() {
+      return '1.0';
+    }
+
+    function hasValidPolicyAcceptancePayload(data) {
+      return ('termsAccepted' in data)
+          && data.termsAccepted == true
+          && ('termsPolicyVersion' in data)
+          && data.termsPolicyVersion == currentLegalPolicyVersion()
+          && ('termsAcceptedAt' in data)
+          && data.termsAcceptedAt == request.time
+          && ('privacyPolicyAccepted' in data)
+          && data.privacyPolicyAccepted == true
+          && ('privacyPolicyVersion' in data)
+          && data.privacyPolicyVersion == currentLegalPolicyVersion()
+          && ('privacyPolicyAcceptedAt' in data)
+          && data.privacyPolicyAcceptedAt == request.time;
+    }
+
+    function hasAcceptedCurrentPolicyFields(userData) {
+      return userData.get('termsAccepted', false) == true
+          && userData.get('termsPolicyVersion', '') == currentLegalPolicyVersion()
+          && userData.get('termsAcceptedAt', null) is timestamp
+          && userData.get('privacyPolicyAccepted', false) == true
+          && userData.get('privacyPolicyVersion', '') == currentLegalPolicyVersion()
+          && userData.get('privacyPolicyAcceptedAt', null) is timestamp;
+    }
+
+    function hasAcceptedCurrentPolicies(userId) {
+      return exists(/databases/$(database)/documents/users/$(userId))
+          && hasAcceptedCurrentPolicyFields(get(/databases/$(database)/documents/users/$(userId)).data);
+    }
+
     // 1. Private User Documents: users/{userId}
-    // Contains sensitive private account data: email, accountStatus, createdAt
+    // Contains sensitive private account data: email, accountStatus, createdAt, legal policy acceptance
     match /users/{userId} {
-      // Strict read/write: Users can ONLY read and write their own private document
-      allow read, create, update: if request.auth != null && request.auth.uid == userId;
+      // Only the account owner can read their private user document
+      allow read: if request.auth != null && request.auth.uid == userId;
+
+      // New registration must match authenticated UID, exclude auth secrets,
+      // stamp createdAt and both acceptance timestamps with request.time,
+      // and explicitly accept current Terms & Conditions and Privacy Policy
+      allow create: if request.auth != null
+                    && request.auth.uid == userId
+                    && request.resource.data.keys().hasOnly([
+                      'uid', 'name', 'email', 'createdAt', 'profileImage', 'accountStatus',
+                      'termsAccepted', 'termsPolicyVersion', 'termsAcceptedAt',
+                      'privacyPolicyAccepted', 'privacyPolicyVersion', 'privacyPolicyAcceptedAt'
+                    ])
+                    && request.resource.data.uid == userId
+                    && request.resource.data.name is string
+                    && request.resource.data.name.trim().size() > 0
+                    && request.resource.data.email is string
+                    && request.resource.data.email.trim().size() > 0
+                    && request.resource.data.profileImage is string
+                    && request.resource.data.accountStatus == 'active'
+                    && request.resource.data.createdAt == request.time
+                    && hasValidPolicyAcceptancePayload(request.resource.data);
+
+      // Preserve existing legitimate profile edits (name and profileImage only)
+      // while keeping createdAt, identity/status fields, and legal acceptance immutable
+      allow update: if request.auth != null
+                    && request.auth.uid == userId
+                    && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['name', 'profileImage'])
+                    && (!('name' in request.resource.data) || request.resource.data.name is string)
+                    && (!('profileImage' in request.resource.data) || request.resource.data.profileImage is string);
+
       allow delete: if false;
     }
 
@@ -143,7 +205,8 @@ service cloud.firestore {
                     && !('handoverVerifiedPin' in request.resource.data)
                     && !('handoverVerificationMethod' in request.resource.data)
                     && exists(/databases/$(database)/documents/items/$(request.resource.data.itemId))
-                    && get(/databases/$(database)/documents/items/$(request.resource.data.itemId)).data.ownerUid == request.resource.data.ownerUid;
+                    && get(/databases/$(database)/documents/items/$(request.resource.data.itemId)).data.ownerUid == request.resource.data.ownerUid
+                    && hasAcceptedCurrentPolicies(request.auth.uid);
 
       // Only authorized exchange participants can execute valid status transitions;
       // immutable fields (PIN, participants, itemId, pricing, schedule, notes) cannot change;
