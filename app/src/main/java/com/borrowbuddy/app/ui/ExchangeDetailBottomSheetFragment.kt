@@ -16,6 +16,7 @@ import com.borrowbuddy.app.model.ExchangeRepository
 import com.borrowbuddy.app.model.ExchangeStatus
 import com.borrowbuddy.app.model.ExchangeType
 import com.borrowbuddy.app.util.ItemPhotoHelper
+import com.borrowbuddy.app.util.TimeManagementHelper
 import com.bumptech.glide.Glide
 import com.bumptech.glide.load.DataSource
 import com.bumptech.glide.load.engine.DiskCacheStrategy
@@ -24,6 +25,16 @@ import com.bumptech.glide.request.RequestListener
 import com.bumptech.glide.request.target.Target
 import com.google.android.material.bottomsheet.BottomSheetDialogFragment
 import java.io.File
+import java.time.ZoneId
+import java.util.Locale
+
+data class ExchangeAcknowledgementDisplayInfo(
+    val isVisible: Boolean,
+    val statusText: String,
+    val versionText: String,
+    val timestampText: String,
+    val agreedDurationText: String
+)
 
 class ExchangeDetailBottomSheetFragment(
     private val exchangeId: String = ""
@@ -38,6 +49,45 @@ class ExchangeDetailBottomSheetFragment(
                     putString(ARG_EXCHANGE_ID, exchangeId)
                 }
             }
+        }
+
+        @JvmOverloads
+        fun buildAcknowledgementDisplayInfo(
+            item: ExchangeItem,
+            zoneId: ZoneId = ZoneId.systemDefault(),
+            locale: Locale = Locale.US
+        ): ExchangeAcknowledgementDisplayInfo {
+            if (!item.borrowerAcknowledged) {
+                return ExchangeAcknowledgementDisplayInfo(
+                    isVisible = false,
+                    statusText = "",
+                    versionText = "",
+                    timestampText = "",
+                    agreedDurationText = ""
+                )
+            }
+            val cleanVersion = item.borrowerAcknowledgementVersion.trim()
+            val versionText = if (cleanVersion.isNotEmpty()) {
+                "Terms & Conditions v$cleanVersion"
+            } else {
+                "Terms & Conditions"
+            }
+            val formattedTime = TimeManagementHelper.formatDateTime(
+                timestampMillis = item.borrowerAcknowledgedAtMillis,
+                zoneId = zoneId,
+                locale = locale
+            ).ifBlank { "Recorded at request" }
+            val agreedDurationText = item.requestedDurationMillis
+                ?.takeIf { it > 0L }
+                ?.let { millis -> "Within ${TimeManagementHelper.formatCompactDuration(millis)} of pickup" }
+                ?: "Not specified"
+            return ExchangeAcknowledgementDisplayInfo(
+                isVisible = true,
+                statusText = "Acknowledged",
+                versionText = versionText,
+                timestampText = formattedTime,
+                agreedDurationText = agreedDurationText
+            )
         }
     }
 
@@ -222,6 +272,17 @@ class ExchangeDetailBottomSheetFragment(
                 tvDetailNote.text = "\"${item.borrowerNote}\""
             } else {
                 layoutDetailNoteRow.visibility = View.GONE
+            }
+
+            val ackInfo = buildAcknowledgementDisplayInfo(item)
+            if (ackInfo.isVisible) {
+                layoutDetailAcknowledgement.visibility = View.VISIBLE
+                tvDetailAckStatus.text = ackInfo.statusText
+                tvDetailAckVersion.text = ackInfo.versionText
+                tvDetailAckTime.text = ackInfo.timestampText
+                tvDetailAckDuration.text = ackInfo.agreedDurationText
+            } else {
+                layoutDetailAcknowledgement.visibility = View.GONE
             }
 
             // Action Buttons

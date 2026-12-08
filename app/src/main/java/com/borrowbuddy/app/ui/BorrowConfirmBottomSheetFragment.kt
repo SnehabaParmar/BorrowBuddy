@@ -1,13 +1,20 @@
 package com.borrowbuddy.app.ui
 
 import android.content.res.ColorStateList
+import android.graphics.Color
 import android.os.Bundle
+import android.text.SpannableString
+import android.text.Spanned
+import android.text.TextPaint
+import android.text.method.LinkMovementMethod
+import android.text.style.ClickableSpan
 import android.util.TypedValue
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
 import android.widget.Toast
 import androidx.core.content.ContextCompat
+import com.borrowbuddy.app.LegalDocumentActivity
 import com.borrowbuddy.app.R
 import com.borrowbuddy.app.databinding.FragmentBottomSheetBorrowConfirmBinding
 import com.borrowbuddy.app.model.CampusItem
@@ -42,6 +49,7 @@ fun interface BorrowRequestDispatcher {
         borrowerNote: String,
         pin: String,
         requestedDurationMillis: Long?,
+        borrowerAcknowledged: Boolean,
         onComplete: ((Boolean, String?) -> Unit)?
     ): ExchangeItem
 }
@@ -51,6 +59,11 @@ class BorrowConfirmBottomSheetFragment(
 ) : BottomSheetDialogFragment() {
 
     companion object {
+        private const val STATE_SELECTED_DURATION_MILLIS = "state_selected_duration_millis"
+        private const val STATE_BORROWER_ACKNOWLEDGED = "state_borrower_acknowledged"
+        internal const val ACKNOWLEDGEMENT_REQUIRED_ERROR =
+            "Please confirm the borrowing acknowledgement before sending your request."
+
         private val secureRandom = SecureRandom()
 
         internal fun generateHandoverPin(): String {
@@ -131,15 +144,41 @@ class BorrowConfirmBottomSheetFragment(
             )
         )
 
-        private val DEFAULT_DISPATCHER = BorrowRequestDispatcher { item, returnTime, borrowerNote, pin, requestedDurationMillis, onComplete ->
+        private val DEFAULT_DISPATCHER = BorrowRequestDispatcher { item, returnTime, borrowerNote, pin, requestedDurationMillis, borrowerAcknowledged, onComplete ->
             ExchangeRepository.addBorrowRequest(
                 item = item,
                 returnTime = returnTime,
                 borrowerNote = borrowerNote,
                 pin = pin,
                 requestedDurationMillis = requestedDurationMillis,
+                borrowerAcknowledged = borrowerAcknowledged,
                 onComplete = onComplete
             )
+        }
+
+        internal fun buildAcknowledgementSummary(
+            item: CampusItem,
+            selectedOption: BorrowDurationOption?
+        ): String {
+            val cleanTitle = item.title.trim().ifBlank { "this item" }
+            val cleanCondition = item.condition.trim().ifBlank { "Not specified" }
+            val cleanOwner = item.ownerName.trim().ifBlank { "the owner" }
+            val cleanPickupSpot = CampusLocationResolver.sanitizePickupSpotForDisplay(item.pickupSpot)
+            val durationPhrase = selectedOption?.let { option ->
+                "${option.label} (from physical handover)"
+            } ?: "the selected borrowing duration (from physical handover)"
+            return "I acknowledge requesting $cleanTitle (Condition: $cleanCondition) from $cleanOwner " +
+                "for $durationPhrase at pickup location $cleanPickupSpot. I agree to take reasonable " +
+                "care of the item and return it within the agreed duration, calculated from physical " +
+                "handover, in its received condition subject to reasonable wear and tear."
+        }
+
+        internal fun shouldResetAcknowledgementOnDurationChange(
+            previousOption: BorrowDurationOption?,
+            newOption: BorrowDurationOption?,
+            currentlyAcknowledged: Boolean
+        ): Boolean {
+            return currentlyAcknowledged && previousOption?.durationMillis != newOption?.durationMillis
         }
 
         /**
@@ -174,9 +213,11 @@ class BorrowConfirmBottomSheetFragment(
          * Validates that [selectedOption] is present and permitted under [maxDurationLabel] before
          * submitting a borrow request. Returns `null` when valid, or an error message otherwise.
          */
+        @JvmOverloads
         fun validateSelectionBeforeSubmit(
             maxDurationLabel: String?,
-            selectedOption: BorrowDurationOption?
+            selectedOption: BorrowDurationOption?,
+            borrowerAcknowledged: Boolean = false
         ): String? {
             val available = availableDurationOptions(maxDurationLabel)
             if (available.isEmpty()) {
@@ -188,27 +229,39 @@ class BorrowConfirmBottomSheetFragment(
             if (selectedOption !in available) {
                 return "Selected borrowing duration exceeds the listing limit"
             }
-            return ExchangeRepository.validateRequestedBorrowDuration(
+            val durationError = ExchangeRepository.validateRequestedBorrowDuration(
                 maxDurationLabel = maxDurationLabel,
                 requestedDurationMillis = selectedOption.durationMillis
             )
+            if (durationError != null) {
+                return durationError
+            }
+            if (!borrowerAcknowledged) {
+                return ACKNOWLEDGEMENT_REQUIRED_ERROR
+            }
+            return null
         }
 
         /**
-         * Validates [selectedOption] against [item]'s `maxDuration` and forwards the agreed human-readable
-         * summary (`expectedReturnDate`) and positive `requestedDurationMillis` to [dispatcher].
-         * Returns the created [ExchangeItem] when dispatched, or `null` if validation blocked submission.
+         * Validates [selectedOption], duration bounds, and explicit [borrowerAcknowledged] consent
+         * before forwarding the agreed summary and duration to [dispatcher].
          */
+        @JvmOverloads
         fun submitBorrowRequest(
             item: CampusItem,
             selectedOption: BorrowDurationOption?,
             borrowerNote: String,
             pin: String,
+            borrowerAcknowledged: Boolean = false,
             dispatcher: BorrowRequestDispatcher = DEFAULT_DISPATCHER,
             onComplete: (Boolean, String?) -> Unit
         ): ExchangeItem? {
-            val validationError = validateSelectionBeforeSubmit(item.maxDuration, selectedOption)
-            if (validationError != null || selectedOption == null) {
+            val validationError = validateSelectionBeforeSubmit(
+                maxDurationLabel = item.maxDuration,
+                selectedOption = selectedOption,
+                borrowerAcknowledged = borrowerAcknowledged
+            )
+            if (validationError != null || selectedOption == null || !borrowerAcknowledged) {
                 onComplete(false, validationError ?: "Please select a borrowing duration")
                 return null
             }
@@ -218,6 +271,7 @@ class BorrowConfirmBottomSheetFragment(
                 borrowerNote = borrowerNote,
                 pin = pin,
                 requestedDurationMillis = selectedOption.durationMillis,
+                borrowerAcknowledged = true,
                 onComplete = onComplete
             )
         }
@@ -227,6 +281,8 @@ class BorrowConfirmBottomSheetFragment(
     private val binding get() = _binding!!
 
     private var selectedDurationOption: BorrowDurationOption? = null
+    private var chipByDurationMillis: Map<Long, Chip> = emptyMap()
+    private var isRestoringUiState: Boolean = false
 
     override fun onCreateView(
         inflater: LayoutInflater,
@@ -265,19 +321,44 @@ class BorrowConfirmBottomSheetFragment(
             )
 
             setupDurationSelector()
+            setupAcknowledgementSection()
+
+            if (savedInstanceState != null) {
+                isRestoringUiState = true
+                val savedDurationMs = savedInstanceState.getLong(STATE_SELECTED_DURATION_MILLIS, -1L)
+                if (savedDurationMs > 0L) {
+                    chipByDurationMillis[savedDurationMs]?.isChecked = true
+                }
+                binding.cbBorrowAcknowledgement.isChecked = savedInstanceState.getBoolean(STATE_BORROWER_ACKNOWLEDGED, false)
+                isRestoringUiState = false
+                refreshAcknowledgementSummary()
+            }
 
             btnCloseConfirm.setOnClickListener {
                 dismiss()
             }
 
             btnSendBorrowRequest.setOnClickListener {
-                val preflightError = validateSelectionBeforeSubmit(item.maxDuration, selectedDurationOption)
-                if (preflightError != null) {
-                    tvDurationError.text = preflightError
+                val durationError = validateSelectionBeforeSubmit(
+                    maxDurationLabel = item.maxDuration,
+                    selectedOption = selectedDurationOption,
+                    borrowerAcknowledged = true
+                )
+                if (durationError != null) {
+                    tvDurationError.text = durationError
                     tvDurationError.visibility = View.VISIBLE
-                    Toast.makeText(requireContext(), preflightError, Toast.LENGTH_SHORT).show()
+                    Toast.makeText(requireContext(), durationError, Toast.LENGTH_SHORT).show()
                     return@setOnClickListener
                 }
+
+                if (!cbBorrowAcknowledgement.isChecked) {
+                    tvBorrowAcknowledgementError.text = ACKNOWLEDGEMENT_REQUIRED_ERROR
+                    tvBorrowAcknowledgementError.visibility = View.VISIBLE
+                    cbBorrowAcknowledgement.requestFocus()
+                    Toast.makeText(requireContext(), ACKNOWLEDGEMENT_REQUIRED_ERROR, Toast.LENGTH_LONG).show()
+                    return@setOnClickListener
+                }
+                tvBorrowAcknowledgementError.visibility = View.GONE
 
                 val note = etBorrowNote.text?.toString()?.trim().orEmpty()
                 val pin = generateHandoverPin()
@@ -301,7 +382,8 @@ class BorrowConfirmBottomSheetFragment(
                     item = item,
                     selectedOption = selectedDurationOption,
                     borrowerNote = note,
-                    pin = pin
+                    pin = pin,
+                    borrowerAcknowledged = cbBorrowAcknowledgement.isChecked
                 ) { success, errorMsg ->
                     if (!isAdded || _binding == null) return@submitBorrowRequest
                     if (success) {
@@ -381,6 +463,7 @@ class BorrowConfirmBottomSheetFragment(
             .build()
 
         val optionByChipId = mutableMapOf<Int, BorrowDurationOption>()
+        val durationChipMap = mutableMapOf<Long, Chip>()
         options.forEach { option ->
             val chipDrawable = ChipDrawable.createFromAttributes(
                 context,
@@ -404,12 +487,15 @@ class BorrowConfirmBottomSheetFragment(
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
             }
             optionByChipId[chip.id] = option
+            durationChipMap[option.durationMillis] = chip
             binding.chipGroupBorrowDuration.addView(chip)
         }
+        chipByDurationMillis = durationChipMap
 
         binding.chipGroupBorrowDuration.setOnCheckedStateChangeListener { _, checkedIds ->
             val checkedId = checkedIds.firstOrNull()
             val option = checkedId?.let { optionByChipId[it] }
+            val previousOption = selectedDurationOption
             selectedDurationOption = option
             if (option != null) {
                 binding.tvDurationError.visibility = View.GONE
@@ -417,6 +503,67 @@ class BorrowConfirmBottomSheetFragment(
             } else {
                 binding.tvDurationHint.text = "Choose how long you need this item. Borrowing time starts after pickup handover."
             }
+            if (!isRestoringUiState &&
+                shouldResetAcknowledgementOnDurationChange(
+                    previousOption = previousOption,
+                    newOption = option,
+                    currentlyAcknowledged = binding.cbBorrowAcknowledgement.isChecked
+                )
+            ) {
+                binding.cbBorrowAcknowledgement.isChecked = false
+            }
+            refreshAcknowledgementSummary()
+        }
+    }
+
+    private fun setupAcknowledgementSection() {
+        val fullText = "I confirm the details above and agree to the Terms & Conditions."
+        val termsLabel = "Terms & Conditions"
+        val start = fullText.indexOf(termsLabel)
+        val linkColor = ContextCompat.getColor(requireContext(), R.color.brand_blue)
+        val spannable = SpannableString(fullText)
+        if (start >= 0) {
+            spannable.setSpan(
+                object : ClickableSpan() {
+                    override fun onClick(widget: View) {
+                        LegalDocumentActivity.openTermsAndConditions(requireContext())
+                    }
+
+                    override fun updateDrawState(ds: TextPaint) {
+                        super.updateDrawState(ds)
+                        ds.color = linkColor
+                        ds.isUnderlineText = true
+                        ds.isFakeBoldText = true
+                    }
+                },
+                start,
+                start + termsLabel.length,
+                Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+            )
+        }
+
+        binding.tvBorrowAcknowledgementConsentText.text = spannable
+        binding.tvBorrowAcknowledgementConsentText.movementMethod = LinkMovementMethod.getInstance()
+        binding.tvBorrowAcknowledgementConsentText.highlightColor = Color.TRANSPARENT
+
+        binding.cbBorrowAcknowledgement.setOnCheckedChangeListener { _, isChecked ->
+            if (isChecked) {
+                binding.tvBorrowAcknowledgementError.visibility = View.GONE
+            }
+        }
+
+        refreshAcknowledgementSummary()
+    }
+
+    private fun refreshAcknowledgementSummary() {
+        _binding?.tvBorrowAcknowledgementSummary?.text = buildAcknowledgementSummary(item, selectedDurationOption)
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        selectedDurationOption?.durationMillis?.let { outState.putLong(STATE_SELECTED_DURATION_MILLIS, it) }
+        _binding?.cbBorrowAcknowledgement?.isChecked?.let {
+            outState.putBoolean(STATE_BORROWER_ACKNOWLEDGED, it)
         }
     }
 

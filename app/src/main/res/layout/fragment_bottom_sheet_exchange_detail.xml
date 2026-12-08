@@ -573,6 +573,140 @@
                         android:textColor="@color/brand_navy"
                         android:textSize="11.5sp" />
                 </LinearLayout>
+
+                <!-- Borrower Acknowledgement Proof (hidden cleanly for legacy exchanges) -->
+                <LinearLayout
+                    android:id="@+id/layoutDetailAcknowledgement"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="8dp"
+                    android:orientation="vertical"
+                    android:visibility="gone"
+                    tools:visibility="visible">
+
+                    <View
+                        android:layout_width="match_parent"
+                        android:layout_height="1dp"
+                        android:layout_marginBottom="8dp"
+                        android:background="@color/border_light" />
+
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:gravity="center_vertical"
+                        android:orientation="horizontal">
+
+                        <TextView
+                            android:layout_width="0dp"
+                            android:layout_height="wrap_content"
+                            android:layout_weight="1"
+                            android:fontFamily="sans-serif"
+                            android:text="Borrower Acknowledgement"
+                            android:textColor="@color/brand_slate"
+                            android:textSize="12sp" />
+
+                        <TextView
+                            android:id="@+id/tvDetailAckStatus"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:background="@drawable/bg_badge_borrowed"
+                            android:fontFamily="sans-serif-bold"
+                            android:paddingStart="8dp"
+                            android:paddingTop="2dp"
+                            android:paddingEnd="8dp"
+                            android:paddingBottom="2dp"
+                            android:textColor="@color/status_borrowed_text"
+                            android:textSize="10.5sp"
+                            tools:text="Acknowledged" />
+                    </LinearLayout>
+
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="6dp"
+                        android:gravity="center_vertical"
+                        android:orientation="horizontal">
+
+                        <TextView
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:fontFamily="sans-serif"
+                            android:text="Policy Version"
+                            android:textColor="@color/brand_slate"
+                            android:textSize="11.5sp" />
+
+                        <TextView
+                            android:id="@+id/tvDetailAckVersion"
+                            android:layout_width="0dp"
+                            android:layout_height="wrap_content"
+                            android:layout_marginStart="12dp"
+                            android:layout_weight="1"
+                            android:fontFamily="sans-serif-medium"
+                            android:gravity="end"
+                            android:textAlignment="viewEnd"
+                            android:textColor="@color/brand_navy"
+                            android:textSize="11.5sp"
+                            tools:text="Terms &amp; Conditions v1.0" />
+                    </LinearLayout>
+
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="4dp"
+                        android:gravity="center_vertical"
+                        android:orientation="horizontal">
+
+                        <TextView
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:fontFamily="sans-serif"
+                            android:text="Acknowledged At"
+                            android:textColor="@color/brand_slate"
+                            android:textSize="11.5sp" />
+
+                        <TextView
+                            android:id="@+id/tvDetailAckTime"
+                            android:layout_width="0dp"
+                            android:layout_height="wrap_content"
+                            android:layout_marginStart="12dp"
+                            android:layout_weight="1"
+                            android:fontFamily="sans-serif-medium"
+                            android:gravity="end"
+                            android:textAlignment="viewEnd"
+                            android:textColor="@color/brand_navy"
+                            android:textSize="11.5sp"
+                            tools:text="08 Dec, 9:45 PM" />
+                    </LinearLayout>
+
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="4dp"
+                        android:gravity="center_vertical"
+                        android:orientation="horizontal">
+
+                        <TextView
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:fontFamily="sans-serif"
+                            android:text="Agreed Duration"
+                            android:textColor="@color/brand_slate"
+                            android:textSize="11.5sp" />
+
+                        <TextView
+                            android:id="@+id/tvDetailAckDuration"
+                            android:layout_width="0dp"
+                            android:layout_height="wrap_content"
+                            android:layout_marginStart="12dp"
+                            android:layout_weight="1"
+                            android:fontFamily="sans-serif-medium"
+                            android:gravity="end"
+                            android:textAlignment="viewEnd"
+                            android:textColor="@color/brand_navy"
+                            android:textSize="11.5sp"
+                            tools:text="Within 6 hours of pickup" />
+                    </LinearLayout>
+                </LinearLayout>
             </LinearLayout>
         </com.google.android.material.card.MaterialCardView>
 
