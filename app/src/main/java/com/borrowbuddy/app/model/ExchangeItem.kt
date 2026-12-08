@@ -49,5 +49,11 @@ data class ExchangeItem(
     val pin: String = "4892",
     val requestedDurationMillis: Long? = null,
     val createdAtMillis: Long? = null,
-    val updatedAtMillis: Long? = null
+    val updatedAtMillis: Long? = null,
+    val acceptedAtMillis: Long? = null,
+    val declinedAtMillis: Long? = null,
+    val handoverAtMillis: Long? = null,
+    val returnInitiatedAtMillis: Long? = null,
+    val completedAtMillis: Long? = null,
+    val cancelledAtMillis: Long? = null
 )

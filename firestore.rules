@@ -117,6 +117,30 @@ service cloud.firestore {
           && getAfter(/databases/$(database)/documents/exchanges/$(exchangeId)).data.status == 'CANCELLED';
     }
 
+    function isValidOptionalEpochMillis(data, fieldName) {
+      return !(fieldName in data)
+          || data[fieldName] == null
+          || (data[fieldName] is int && data[fieldName] > 0);
+    }
+
+    function hasValidAndActiveScheduledWindow(itemData) {
+      let hasFrom = ('availableFromMillis' in itemData) && itemData.availableFromMillis != null;
+      let hasUntil = ('availableUntilMillis' in itemData) && itemData.availableUntilMillis != null;
+      let nowMs = request.time.toMillis();
+      return isValidOptionalEpochMillis(itemData, 'availableFromMillis')
+          && isValidOptionalEpochMillis(itemData, 'availableUntilMillis')
+          && (!hasFrom || !hasUntil || itemData.availableUntilMillis > itemData.availableFromMillis)
+          && (!hasFrom || nowMs >= itemData.availableFromMillis)
+          && (!hasUntil || nowMs < itemData.availableUntilMillis);
+    }
+
+    function isItemWithinScheduledAvailability(itemData) {
+      let rawMode = itemData.get('availabilityMode', 'MANUAL');
+      let mode = rawMode is string ? rawMode.upper().trim() : 'MANUAL';
+      return !(mode == 'DATE_RANGE' || mode == 'TIME_WINDOW')
+          || hasValidAndActiveScheduledWindow(itemData);
+    }
+
     function isItemBaseAvailableAndUnlocked(itemId, expectedOwnerUid) {
       return itemId is string
           && itemId.size() > 0
@@ -128,7 +152,8 @@ service cloud.firestore {
     }
 
     function isItemAvailableAndUnlocked(itemId, expectedOwnerUid) {
-      return isItemBaseAvailableAndUnlocked(itemId, expectedOwnerUid);
+      return isItemBaseAvailableAndUnlocked(itemId, expectedOwnerUid)
+          && isItemWithinScheduledAvailability(get(/databases/$(database)/documents/items/$(itemId)).data);
     }
 
     function isOwnerAcceptingExchangeLock(itemId, nextData) {
@@ -274,6 +299,80 @@ service cloud.firestore {
       allow delete: if request.auth != null && resource.data.uid == request.auth.uid;
     }
 
+    function maxBorrowDurationMillisForPolicy(rawPolicy) {
+      let key = rawPolicy is string ? rawPolicy.lower().trim() : '';
+      return key == 'a few hours' ? 21600000
+        : (key == '1 day' || key == 'up to 1 day') ? 86400000
+        : (key == 'up to 2 days' || key == '2 days') ? 172800000
+        : (key == 'up to 3 days' || key == '3 days') ? 259200000
+        : (key == '1 week' || key == 'up to 1 week' || key == '7 days' || key == 'flexible') ? 604800000
+        : 0;
+    }
+
+    function matchesExpectedPickupSpot(itemData, exchangePickupSpot) {
+      let hasExplicitSpot = 'pickupSpot' in itemData
+        && itemData.pickupSpot is string
+        && itemData.pickupSpot.trim().size() > 0;
+      return exchangePickupSpot is string
+        && (hasExplicitSpot
+            ? exchangePickupSpot == itemData.pickupSpot
+            : exchangePickupSpot in ['Main Library', 'Campus Library']);
+    }
+
+    function hasValidExchangeTermsMatchingItem(itemId, nextData) {
+      let itemData = get(/databases/$(database)/documents/items/$(itemId)).data;
+      let expectedTitle = itemData.title;
+      let expectedCategory = ('category' in itemData && itemData.category is string && itemData.category.trim().size() > 0)
+        ? itemData.category
+        : 'TECH';
+      let expectedPriceLabel = ('priceLabel' in itemData && itemData.priceLabel is string && itemData.priceLabel.trim().size() > 0)
+        ? itemData.priceLabel
+        : 'FREE';
+      let expectedIsFree = ('isFree' in itemData && itemData.isFree is bool)
+        ? itemData.isFree
+        : (expectedPriceLabel.lower().trim() == 'free');
+      let expectedDeposit = ('securityDeposit' in itemData && itemData.securityDeposit is string && itemData.securityDeposit.trim().size() > 0)
+        ? itemData.securityDeposit
+        : 'None';
+      let expectedDuration = ('maxDuration' in itemData && itemData.maxDuration is string && itemData.maxDuration.trim().size() > 0)
+        ? itemData.maxDuration
+        : 'Up to 3 days';
+      let maxDurationMs = maxBorrowDurationMillisForPolicy(expectedDuration);
+
+      return expectedTitle is string
+        && expectedTitle.trim().size() > 0
+        && nextData.title is string
+        && (nextData.title == expectedTitle || nextData.title == expectedTitle.trim())
+        && nextData.category == expectedCategory
+        && nextData.priceLabel == expectedPriceLabel
+        && nextData.isFree == expectedIsFree
+        && nextData.securityDeposit == expectedDeposit
+        && matchesExpectedPickupSpot(itemData, nextData.pickupSpot)
+        && nextData.duration == expectedDuration
+        && 'requestedDurationMillis' in nextData
+        && nextData.requestedDurationMillis is int
+        && nextData.requestedDurationMillis >= 7200000
+        && maxDurationMs > 0
+        && nextData.requestedDurationMillis <= maxDurationMs
+        && 'expectedReturnDate' in nextData
+        && nextData.expectedReturnDate is string
+        && nextData.expectedReturnDate.trim().size() > 0
+        && nextData.expectedReturnDate.size() <= 160;
+    }
+
+    function isUnsetTimestampField(data, fieldName) {
+      return data.get(fieldName, null) == null;
+    }
+
+    function hasNoLifecycleMilestonesOnCreate(data) {
+      return !('acceptedAt' in data)
+          && !('declinedAt' in data)
+          && !('handoverAt' in data)
+          && !('returnInitiatedAt' in data)
+          && !('completedAt' in data)
+          && !('cancelledAt' in data);
+    }
+
     function hasValidHandoverSecretAfterCreate(exchangeId, borrowerUid) {
       let secretPath = /databases/$(database)/documents/exchanges/$(exchangeId)/secrets/handover;
       return existsAfter(secretPath)
@@ -301,7 +400,10 @@ service cloud.firestore {
                   && (resource.data.ownerUid == request.auth.uid
                       || resource.data.borrowerUid == request.auth.uid);
 
-      // Authenticated students can submit an initial borrow request for someone else's existing item
+      // Authenticated students can submit an initial borrow request for someone else's existing,
+      // available, and unlocked item (multiple pending AWAITING_RESPONSE requests remain allowed);
+      // createdAt and updatedAt must be server-stamped, handover milestones/date cannot be pre-seeded,
+      // and the handover PIN must be created atomically in borrower-only exchanges/{exchangeId}/secrets/handover
       allow create: if request.auth != null
                     && request.resource.data.borrowerUid == request.auth.uid
                     && request.resource.data.ownerUid is string
@@ -311,22 +413,32 @@ service cloud.firestore {
                     && request.resource.data.itemId.size() > 0
                     && request.resource.data.status == 'AWAITING_RESPONSE'
                     && request.resource.data.currentStepIndex == 1
+                    && request.resource.data.createdAt == request.time
+                    && request.resource.data.updatedAt == request.time
+                    && (!('handoverDate' in request.resource.data)
+                        || (request.resource.data.handoverDate is string
+                            && request.resource.data.handoverDate == ''))
+                    && hasNoLifecycleMilestonesOnCreate(request.resource.data)
                     && !('pin' in request.resource.data)
                     && !('handoverVerifiedPin' in request.resource.data)
                     && !('handoverVerificationMethod' in request.resource.data)
                     && isItemAvailableAndUnlocked(request.resource.data.itemId, request.resource.data.ownerUid)
                     && hasAcceptedCurrentPolicies(request.auth.uid)
+                    && hasValidExchangeTermsMatchingItem(request.resource.data.itemId, request.resource.data)
                     && hasValidHandoverSecretAfterCreate(exchangeId, request.auth.uid);
 
       // Only authorized exchange participants can execute valid status transitions;
-      // immutable fields (PIN, participants, itemId, pricing, schedule, notes) cannot change;
-      // only the owner may transition to BORROWED and must submit verified PIN & method matching stored PIN
+      // immutable fields (participants, itemId, terms, createdAt, prior milestone timestamps, absent/legacy PIN)
+      // cannot change; every transition must set updatedAt and its single target milestone timestamp to request.time;
+      // only the owner may transition to BORROWED with verified PIN/method matching stored secret (or legacy PIN);
+      // accepting locks the item atomically while cancelling a locked exchange or confirming return unlocks it atomically
       allow update: if request.auth != null
                     && (resource.data.ownerUid == request.auth.uid
                         || resource.data.borrowerUid == request.auth.uid)
                     && request.resource.data.ownerUid == resource.data.ownerUid
                     && request.resource.data.borrowerUid == resource.data.borrowerUid
                     && request.resource.data.itemId == resource.data.itemId
+                    && request.resource.data.updatedAt == request.time
                     && (
                       (!('pin' in resource.data) && !('pin' in request.resource.data))
                       || ('pin' in resource.data
@@ -334,48 +446,71 @@ service cloud.firestore {
                           && request.resource.data.pin == resource.data.pin)
                     )
                     && (
-                      (request.resource.data.status == 'BORROWED'
-                        && request.resource.data.diff(resource.data).affectedKeys()
-                            .hasOnly(['status', 'currentStepIndex', 'updatedAt', 'handoverDate', 'handoverVerifiedPin', 'handoverVerificationMethod'])
-                        && (!('handoverDate' in request.resource.data.diff(resource.data).affectedKeys())
-                            || resource.data.get('handoverDate', '') == '')
-                        && 'handoverVerifiedPin' in request.resource.data.diff(resource.data).affectedKeys()
-                        && 'handoverVerificationMethod' in request.resource.data.diff(resource.data).affectedKeys()
-                        && request.resource.data.handoverVerifiedPin is string
-                        && request.resource.data.handoverVerifiedPin.matches('^[0-9]{4}$')
-                        && request.resource.data.handoverVerificationMethod in ['QR_SCAN', 'MANUAL_OTP']
-                        && hasMatchingHandoverPin(exchangeId, resource.data, request.resource.data.handoverVerifiedPin))
-                      ||
-                      (request.resource.data.status != 'BORROWED'
-                        && request.resource.data.diff(resource.data).affectedKeys()
-                            .hasOnly(['status', 'currentStepIndex', 'updatedAt']))
-                    )
-                    && (
                       (resource.data.ownerUid == request.auth.uid
                         && ((resource.data.status == 'AWAITING_RESPONSE'
                               && ((request.resource.data.status == 'HANDOVER_PENDING'
                                     && request.resource.data.currentStepIndex == 3
+                                    && request.resource.data.diff(resource.data).affectedKeys()
+                                        .hasOnly(['status', 'currentStepIndex', 'updatedAt', 'acceptedAt'])
+                                    && isUnsetTimestampField(resource.data, 'acceptedAt')
+                                    && request.resource.data.acceptedAt == request.time
                                     && isAcceptingExchangeWithAtomicItemLock(exchangeId, resource.data.itemId, resource.data.ownerUid))
-                                  || (request.resource.data.status == 'DECLINED' && request.resource.data.currentStepIndex == 1)))
+                                  || (request.resource.data.status == 'DECLINED'
+                                    && request.resource.data.currentStepIndex == 1
+                                    && request.resource.data.diff(resource.data).affectedKeys()
+                                        .hasOnly(['status', 'currentStepIndex', 'updatedAt', 'declinedAt'])
+                                    && isUnsetTimestampField(resource.data, 'declinedAt')
+                                    && request.resource.data.declinedAt == request.time)))
                             || (resource.data.status in ['ACCEPTED', 'HANDOVER_PENDING']
                               && request.resource.data.status == 'BORROWED'
-                              && request.resource.data.currentStepIndex == 4)
+                              && request.resource.data.currentStepIndex == 4
+                              && request.resource.data.diff(resource.data).affectedKeys()
+                                  .hasOnly(['status', 'currentStepIndex', 'updatedAt', 'handoverAt', 'handoverDate', 'handoverVerifiedPin', 'handoverVerificationMethod'])
+                              && isUnsetTimestampField(resource.data, 'handoverAt')
+                              && request.resource.data.handoverAt == request.time
+                              && (!('handoverDate' in request.resource.data.diff(resource.data).affectedKeys())
+                                  || ((resource.data.get('handoverDate', '') == ''
+                                          || resource.data.get('handoverDate', null) == null)
+                                      && request.resource.data.handoverDate is string
+                                      && request.resource.data.handoverDate.size() <= 40))
+                              && 'handoverVerifiedPin' in request.resource.data.diff(resource.data).affectedKeys()
+                              && 'handoverVerificationMethod' in request.resource.data.diff(resource.data).affectedKeys()
+                              && request.resource.data.handoverVerifiedPin is string
+                              && request.resource.data.handoverVerifiedPin.matches('^[0-9]{4}$')
+                              && request.resource.data.handoverVerificationMethod in ['QR_SCAN', 'MANUAL_OTP']
+                              && hasMatchingHandoverPin(exchangeId, resource.data, request.resource.data.handoverVerifiedPin))
                             || (resource.data.status == 'RETURN_PENDING'
                               && request.resource.data.status == 'COMPLETED'
                               && request.resource.data.currentStepIndex == 7
+                              && request.resource.data.diff(resource.data).affectedKeys()
+                                  .hasOnly(['status', 'currentStepIndex', 'updatedAt', 'completedAt'])
+                              && isUnsetTimestampField(resource.data, 'completedAt')
+                              && request.resource.data.completedAt == request.time
                               && isCompletingReturnWithAtomicItemUnlock(exchangeId, resource.data.itemId))))
                       ||
                       (resource.data.borrowerUid == request.auth.uid
                         && ((resource.data.status == 'AWAITING_RESPONSE'
                               && request.resource.data.status == 'CANCELLED'
-                              && request.resource.data.currentStepIndex == 1)
+                              && request.resource.data.currentStepIndex == 1
+                              && request.resource.data.diff(resource.data).affectedKeys()
+                                  .hasOnly(['status', 'currentStepIndex', 'updatedAt', 'cancelledAt'])
+                              && isUnsetTimestampField(resource.data, 'cancelledAt')
+                              && request.resource.data.cancelledAt == request.time)
                             || (resource.data.status in ['ACCEPTED', 'HANDOVER_PENDING']
                               && request.resource.data.status == 'CANCELLED'
                               && request.resource.data.currentStepIndex == 1
+                              && request.resource.data.diff(resource.data).affectedKeys()
+                                  .hasOnly(['status', 'currentStepIndex', 'updatedAt', 'cancelledAt'])
+                              && isUnsetTimestampField(resource.data, 'cancelledAt')
+                              && request.resource.data.cancelledAt == request.time
                               && isCancellingLockedExchangeWithAtomicItemUnlock(exchangeId, resource.data.itemId))
                             || (resource.data.status in ['BORROWED', 'OVERDUE']
                               && request.resource.data.status == 'RETURN_PENDING'
-                              && request.resource.data.currentStepIndex == 5)))
+                              && request.resource.data.currentStepIndex == 5
+                              && request.resource.data.diff(resource.data).affectedKeys()
+                                  .hasOnly(['status', 'currentStepIndex', 'updatedAt', 'returnInitiatedAt'])
+                              && isUnsetTimestampField(resource.data, 'returnInitiatedAt')
+                              && request.resource.data.returnInitiatedAt == request.time)))
                     );
 
       allow delete: if false;

@@ -34,16 +34,21 @@ object ActivityHelper {
     }
 
     private fun resolveNumericActivityTimestampMillis(exchange: ExchangeItem): Long? {
-        return when (exchange.status) {
-            ExchangeStatus.AWAITING_RESPONSE -> {
-                exchange.createdAtMillis?.takeIf { it > 0L }
-                    ?: exchange.updatedAtMillis?.takeIf { it > 0L }
-            }
-            else -> {
-                exchange.updatedAtMillis?.takeIf { it > 0L }
-                    ?: exchange.createdAtMillis?.takeIf { it > 0L }
-            }
+        val milestone = when (exchange.status) {
+            ExchangeStatus.AWAITING_RESPONSE -> exchange.createdAtMillis
+            ExchangeStatus.ACCEPTED,
+            ExchangeStatus.HANDOVER_PENDING -> exchange.acceptedAtMillis
+            ExchangeStatus.BORROWED,
+            ExchangeStatus.OVERDUE -> exchange.handoverAtMillis
+            ExchangeStatus.RETURN_PENDING -> exchange.returnInitiatedAtMillis
+            ExchangeStatus.COMPLETED,
+            ExchangeStatus.RETURNED -> exchange.completedAtMillis
+            ExchangeStatus.CANCELLED -> exchange.cancelledAtMillis
+            ExchangeStatus.DECLINED -> exchange.declinedAtMillis
         }
+        return milestone?.takeIf { it > 0L }
+            ?: exchange.updatedAtMillis?.takeIf { it > 0L }
+            ?: exchange.createdAtMillis?.takeIf { it > 0L }
     }
 
     private fun resolveLegacyDateString(exchange: ExchangeItem): String {
@@ -61,8 +66,9 @@ object ActivityHelper {
 
     /**
      * Resolves the chronological epoch-millisecond timestamp for [exchange] in My Activities.
-     * Prefers numeric `createdAtMillis` / `updatedAtMillis`, falling back to legacy date strings
-     * only when numeric timestamps are unavailable. Never treats `"Just now"` as a real timestamp.
+     * Prefers status-specific lifecycle timestamps, then numeric `updatedAtMillis` / `createdAtMillis`,
+     * falling back to legacy date strings only when numeric timestamps are unavailable.
+     * Never treats `"Just now"` as a real timestamp.
      */
     fun getActivityTimestampMillis(exchange: ExchangeItem): Long {
         resolveNumericActivityTimestampMillis(exchange)?.let { return it }

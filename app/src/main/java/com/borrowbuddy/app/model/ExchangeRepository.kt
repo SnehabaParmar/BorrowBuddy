@@ -9,6 +9,7 @@ import com.borrowbuddy.app.util.TimeManagementHelper
 import com.google.firebase.Timestamp
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.firestore.DocumentSnapshot
+import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.FirebaseFirestoreException
 import com.google.firebase.firestore.ListenerRegistration
@@ -265,12 +266,7 @@ object ExchangeRepository {
                 .whereEqualTo("borrowerUid", currentUid)
                 .addSnapshotListener { snapshot, error ->
                     if (error != null || snapshot == null) return@addSnapshotListener
-                    val parsed = linkedMapOf<String, Pair<Long, ExchangeItem>>()
-                    for (doc in snapshot.documents) {
-                        val exchange = docToExchangeItem(doc, currentUid) ?: continue
-                        val createdAt = parseTimestampMillis(doc.data?.get("createdAt")) ?: 0L
-                        parsed[exchange.id] = createdAt to exchange
-                    }
+                    val parsed = parseExchangeSnapshotEntries(snapshot.documents, currentUid)
                     val changed: Boolean
                     val exchangesNeedingPin = mutableListOf<String>()
                     synchronized(repoLock) {
@@ -302,12 +298,7 @@ object ExchangeRepository {
                 .whereEqualTo("ownerUid", currentUid)
                 .addSnapshotListener { snapshot, error ->
                     if (error != null || snapshot == null) return@addSnapshotListener
-                    val parsed = linkedMapOf<String, Pair<Long, ExchangeItem>>()
-                    for (doc in snapshot.documents) {
-                        val exchange = docToExchangeItem(doc, currentUid) ?: continue
-                        val createdAt = parseTimestampMillis(doc.data?.get("createdAt")) ?: 0L
-                        parsed[exchange.id] = createdAt to exchange
-                    }
+                    val parsed = parseExchangeSnapshotEntries(snapshot.documents, currentUid)
                     val changed: Boolean
                     synchronized(repoLock) {
                         if (listeningUid != currentUid) return@addSnapshotListener
@@ -327,6 +318,47 @@ object ExchangeRepository {
                     if (changed) notifyChanges()
                 }
         }
+    }
+
+    /**
+     * Resolves the sort key (`createdAt` descending) for listener snapshots, ensuring pending
+     * server timestamp writes do not collapse to `0L` and sink to the bottom of the list.
+     */
+    internal fun resolveSnapshotSortTimestampMillis(
+        exchange: ExchangeItem,
+        hasPendingWrites: Boolean = false,
+        previousSortTimestampMillis: Long? = null,
+        fallbackNowMillis: Long = System.currentTimeMillis()
+    ): Long {
+        exchange.createdAtMillis?.takeIf { it > 0L }?.let { return it }
+        if (hasPendingWrites) {
+            return previousSortTimestampMillis?.takeIf { it > 0L }
+                ?: exchange.updatedAtMillis?.takeIf { it > 0L }
+                ?: fallbackNowMillis.takeIf { it > 0L }
+                ?: 0L
+        }
+        return previousSortTimestampMillis?.takeIf { it > 0L } ?: 0L
+    }
+
+    private fun parseExchangeSnapshotEntries(
+        documents: List<DocumentSnapshot>,
+        currentUid: String
+    ): LinkedHashMap<String, Pair<Long, ExchangeItem>> {
+        val parsed = linkedMapOf<String, Pair<Long, ExchangeItem>>()
+        for (doc in documents) {
+            val exchange = docToExchangeItem(doc, currentUid) ?: continue
+            val hasPendingWrites = try {
+                doc.metadata.hasPendingWrites()
+            } catch (_: Exception) {
+                false
+            }
+            val sortTimestamp = resolveSnapshotSortTimestampMillis(
+                exchange = exchange,
+                hasPendingWrites = hasPendingWrites
+            )
+            parsed[exchange.id] = sortTimestamp to exchange
+        }
+        return parsed
     }
 
     private fun rebuildExchangeListLocked(currentUid: String): Boolean {
@@ -947,9 +979,8 @@ object ExchangeRepository {
      * Validates a borrower's agreed [requestedDurationMillis] against a listing's [maxDurationLabel]
      * using [TimeManagementHelper] as the single source of duration policy truth.
      *
-     * Returns `null` when valid, or a user-facing error message when the requested duration is
-     * missing, non-positive, invalid, or exceeds the listing's maximum duration.
-     * `"Flexible"` imposes no upper duration limit while still requiring a positive duration.
+     * Enforces `[TimeManagementHelper.MIN_BORROW_DURATION_MILLIS, spec.maxDurationMillis]` (2 hours
+     * minimum across all policies, 7 days maximum for `"Flexible"` and `"1 Week"`).
      */
     fun validateRequestedBorrowDuration(
         maxDurationLabel: String?,
@@ -958,11 +989,11 @@ object ExchangeRepository {
         if (requestedDurationMillis == null || requestedDurationMillis <= 0L) {
             return "Select a valid borrowing duration"
         }
+        if (requestedDurationMillis < TimeManagementHelper.MIN_BORROW_DURATION_MILLIS) {
+            return "Borrowing duration must be at least 2 hours"
+        }
         val spec = TimeManagementHelper.parseBorrowDuration(maxDurationLabel)
             ?: return "Unsupported listing borrowing duration"
-        if (spec.isFlexible) {
-            return null
-        }
         val maxMillis = spec.maxDurationMillis ?: return "Unsupported listing borrowing duration"
         if (requestedDurationMillis > maxMillis) {
             return "Requested duration exceeds the maximum allowed (${spec.canonicalLabel})"
@@ -971,17 +1002,19 @@ object ExchangeRepository {
     }
 
     /**
-     * Resolves the confirmed handover timestamp in epoch milliseconds from [exchange].
+     * Resolves the confirmed handover timestamp in epoch milliseconds from [exchange] while it is
+     * actively `BORROWED` or `OVERDUE`.
      *
-     * Existing Firestore security rules write `updatedAt = now` when `CONFIRM_HANDOVER` moves an
-     * exchange into `BORROWED`. While active in `BORROWED` or `OVERDUE`, `updatedAtMillis` serves
-     * as the handover anchor without requiring additional handover fields in Firestore updates.
+     * Prefers dedicated `handoverAtMillis`, falling back to `updatedAtMillis` only when
+     * `handoverAtMillis` is absent (legacy exchanges), without mutating or fabricating
+     * `handoverAtMillis`. Returns `null` for non-active statuses or when neither timestamp exists.
      */
     fun resolveHandoverAtMillis(exchange: ExchangeItem): Long? {
         if (exchange.status != ExchangeStatus.BORROWED && exchange.status != ExchangeStatus.OVERDUE) {
             return null
         }
-        return exchange.updatedAtMillis?.takeIf { it > 0L }
+        return exchange.handoverAtMillis?.takeIf { it > 0L }
+            ?: exchange.updatedAtMillis?.takeIf { it > 0L }
     }
 
     /**
@@ -1087,14 +1120,22 @@ object ExchangeRepository {
         return map
     }
 
+    /**
+     * Serializes a newly created remote exchange document with server-authoritative
+     * `createdAt` and `updatedAt` transforms and no plaintext handover PIN or pre-seeded milestones.
+     */
     internal fun exchangeToFirestoreMap(
         item: ExchangeItem,
         includePin: Boolean = false
     ): Map<String, Any> {
-        return exchangeToMap(
-            item = item,
+        val map = exchangeToMap(
+            item = item.copy(handoverDate = ""),
             includePin = includePin
-        )
+        ).toMutableMap()
+        val serverTimestamp = FieldValue.serverTimestamp()
+        map["createdAt"] = serverTimestamp
+        map["updatedAt"] = serverTimestamp
+        return map
     }
 
     fun handoverSecretToMap(borrowerUid: String, pin: String): Map<String, Any> {
@@ -1124,6 +1165,12 @@ object ExchangeRepository {
         val requestedDurationMillis = parsePositiveDurationMillis(data["requestedDurationMillis"])
         val createdAtMillis = parsePositiveMillis(data["createdAt"])
         val updatedAtMillis = parsePositiveMillis(data["updatedAt"])
+        val acceptedAtMillis = parsePositiveMillis(data["acceptedAt"])
+        val declinedAtMillis = parsePositiveMillis(data["declinedAt"])
+        val handoverAtMillis = parsePositiveMillis(data["handoverAt"])
+        val returnInitiatedAtMillis = parsePositiveMillis(data["returnInitiatedAt"])
+        val completedAtMillis = parsePositiveMillis(data["completedAt"])
+        val cancelledAtMillis = parsePositiveMillis(data["cancelledAt"])
 
         return ExchangeItem(
             id = id,
@@ -1154,12 +1201,22 @@ object ExchangeRepository {
             pin = (data["pin"] as? String)?.trim().orEmpty(),
             requestedDurationMillis = requestedDurationMillis,
             createdAtMillis = createdAtMillis,
-            updatedAtMillis = updatedAtMillis
+            updatedAtMillis = updatedAtMillis,
+            acceptedAtMillis = acceptedAtMillis,
+            declinedAtMillis = declinedAtMillis,
+            handoverAtMillis = handoverAtMillis,
+            returnInitiatedAtMillis = returnInitiatedAtMillis,
+            completedAtMillis = completedAtMillis,
+            cancelledAtMillis = cancelledAtMillis
         )
     }
 
     fun docToExchangeItem(doc: DocumentSnapshot, currentUserUid: String): ExchangeItem? {
-        return mapToExchangeItem(doc.id, doc.data, currentUserUid)
+        return mapToExchangeItem(
+            doc.id,
+            doc.getData(DocumentSnapshot.ServerTimestampBehavior.ESTIMATE),
+            currentUserUid
+        )
     }
 
     /**
@@ -1345,6 +1402,109 @@ object ExchangeRepository {
         }
     }
 
+    internal fun validateRemoteBorrowDuration(
+        maxDurationLabel: String?,
+        requestedDurationMillis: Long?
+    ): String? {
+        if (requestedDurationMillis == null || requestedDurationMillis <= 0L) {
+            return "Select a valid borrowing duration"
+        }
+        return validateRequestedBorrowDuration(maxDurationLabel, requestedDurationMillis)
+    }
+
+    internal fun validateReviewedListingMatchesLatest(
+        reviewedItem: CampusItem,
+        latestItem: CampusItem
+    ): String? {
+        val reviewedTitle = reviewedItem.title.trim()
+        val latestTitle = latestItem.title.trim()
+        val reviewedCondition = reviewedItem.condition.trim().ifBlank { "Like New" }
+        val latestCondition = latestItem.condition.trim().ifBlank { "Like New" }
+        val reviewedOwnerUid = reviewedItem.ownerUid.trim()
+        val latestOwnerUid = latestItem.ownerUid.trim()
+        val reviewedOwnerName = reviewedItem.ownerName.trim().ifBlank { "Student" }
+        val latestOwnerName = latestItem.ownerName.trim().ifBlank { "Student" }
+        val reviewedPickupSpot = reviewedItem.pickupSpot.trim().ifBlank { "Main Library" }
+        val latestPickupSpot = latestItem.pickupSpot.trim().ifBlank { "Main Library" }
+        val reviewedPickupLocId = reviewedItem.pickupLocationId?.trim()?.takeIf { it.isNotEmpty() }
+        val latestPickupLocId = latestItem.pickupLocationId?.trim()?.takeIf { it.isNotEmpty() }
+        val reviewedPriceLabel = reviewedItem.priceLabel.trim().ifBlank { "FREE" }
+        val latestPriceLabel = latestItem.priceLabel.trim().ifBlank { "FREE" }
+        val reviewedDeposit = reviewedItem.securityDeposit.trim().ifBlank { "None" }
+        val latestDeposit = latestItem.securityDeposit.trim().ifBlank { "None" }
+        val reviewedMaxDuration = reviewedItem.maxDuration.trim().ifBlank { TimeManagementHelper.LABEL_UP_TO_THREE_DAYS }
+        val latestMaxDuration = latestItem.maxDuration.trim().ifBlank { TimeManagementHelper.LABEL_UP_TO_THREE_DAYS }
+
+        val termsChanged = reviewedTitle != latestTitle ||
+            reviewedCondition != latestCondition ||
+            reviewedOwnerUid != latestOwnerUid ||
+            reviewedOwnerName != latestOwnerName ||
+            reviewedPickupSpot != latestPickupSpot ||
+            reviewedPickupLocId != latestPickupLocId ||
+            reviewedItem.isFree != latestItem.isFree ||
+            reviewedPriceLabel != latestPriceLabel ||
+            reviewedDeposit != latestDeposit ||
+            reviewedMaxDuration != latestMaxDuration
+
+        return if (termsChanged) {
+            "This listing was updated by the owner since you opened the confirmation sheet. Please review the updated listing and reopen the confirmation sheet."
+        } else {
+            null
+        }
+    }
+
+    internal fun resolveRemoteBorrowSnapshot(
+        templateExchange: ExchangeItem,
+        latestItem: CampusItem,
+        returnTime: String,
+        requestedDurationMillis: Long?,
+        reviewedItem: CampusItem? = null
+    ): Pair<ExchangeItem?, String?> {
+        if (reviewedItem != null) {
+            val staleListingError = validateReviewedListingMatchesLatest(reviewedItem, latestItem)
+            if (staleListingError != null) {
+                return null to staleListingError
+            }
+        }
+        val cleanDurationLabel = latestItem.maxDuration.ifBlank { TimeManagementHelper.LABEL_UP_TO_THREE_DAYS }
+        val durationError = validateRemoteBorrowDuration(cleanDurationLabel, requestedDurationMillis)
+        if (durationError != null) {
+            return null to durationError
+        }
+        val cleanReturnTime = returnTime.trim()
+        if (cleanReturnTime.isEmpty()) {
+            return null to "Please select a valid return schedule"
+        }
+        if (cleanReturnTime.length > 160) {
+            return null to "Return schedule description is too long"
+        }
+        val remoteUrl = latestItem.primaryImageUrl.ifBlank { latestItem.imageUri }
+            .trim()
+            .takeIf { it.startsWith("https://", ignoreCase = true) }
+            .orEmpty()
+        val cleanTitle = latestItem.title.trim()
+        if (cleanTitle.isEmpty()) {
+            return null to "This listing is no longer available"
+        }
+        val refreshedExchange = templateExchange.copy(
+            itemId = latestItem.id,
+            title = cleanTitle,
+            category = latestItem.category.ifBlank { "TECH" },
+            imageUri = remoteUrl,
+            ownerName = latestItem.ownerName.ifBlank { "Student" },
+            ownerDept = latestItem.department.ifBlank { "IMSc.IT" },
+            ownerUid = latestItem.ownerUid.trim(),
+            pickupSpot = latestItem.pickupSpot.ifBlank { "Main Library" },
+            duration = cleanDurationLabel,
+            priceLabel = latestItem.priceLabel.ifBlank { "FREE" },
+            isFree = latestItem.isFree,
+            securityDeposit = latestItem.securityDeposit.ifBlank { "None" },
+            expectedReturnDate = cleanReturnTime,
+            requestedDurationMillis = requestedDurationMillis
+        )
+        return refreshedExchange to null
+    }
+
     @JvmOverloads
     fun addBorrowRequest(
         item: CampusItem,
@@ -1360,9 +1520,10 @@ object ExchangeRepository {
         val borrowerName = currentAuth?.displayName?.ifBlank { currentProfile.fullName } ?: currentProfile.fullName
         val remoteUrl = item.primaryImageUrl.ifBlank { item.imageUri }
         val now = System.currentTimeMillis()
-        val effectiveDurationLabel = item.maxDuration.ifBlank { TimeManagementHelper.LABEL_ONE_DAY }
+        val effectiveDurationLabel = item.maxDuration.ifBlank { TimeManagementHelper.LABEL_UP_TO_THREE_DAYS }
 
         val fs = firestore
+        val isRemoteSession = fs != null && isFirebaseAvailable
         val docRef = fs?.collection(COLLECTION_EXCHANGES)?.document()
         val generatedId = docRef?.id ?: ("ex_b_$now")
 
@@ -1398,7 +1559,17 @@ object ExchangeRepository {
             updatedAtMillis = now
         )
 
-        if (requestedDurationMillis != null) {
+        if (isRemoteSession) {
+            val remoteDurationError = validateRemoteBorrowDuration(effectiveDurationLabel, requestedDurationMillis)
+            if (remoteDurationError != null) {
+                onComplete?.invoke(false, remoteDurationError)
+                return newExchange
+            }
+            if (returnTime.isBlank()) {
+                onComplete?.invoke(false, "Please select a valid return schedule")
+                return newExchange
+            }
+        } else if (requestedDurationMillis != null) {
             val durationError = validateRequestedBorrowDuration(effectiveDurationLabel, requestedDurationMillis)
             if (durationError != null) {
                 onComplete?.invoke(false, durationError)
@@ -1416,7 +1587,7 @@ object ExchangeRepository {
             return newExchange
         }
 
-        if (fs == null || !isFirebaseAvailable) {
+        if (!isRemoteSession) {
             val duplicate = synchronized(repoLock) {
                 if (hasDuplicateActiveRequest(exchangeList, item.id, borrowerUid)) {
                     true
@@ -1501,6 +1672,29 @@ object ExchangeRepository {
                     return@addOnSuccessListener
                 }
 
+                if (latestItem.ownerUid.trim() == signedInUid) {
+                    synchronized(repoLock) {
+                        pendingSubmissionKeys.remove(submissionKey)
+                    }
+                    onComplete?.invoke(false, "You cannot borrow your own listing")
+                    return@addOnSuccessListener
+                }
+
+                val (refreshedExchange, termError) = resolveRemoteBorrowSnapshot(
+                    templateExchange = newExchange,
+                    latestItem = latestItem,
+                    returnTime = returnTime,
+                    requestedDurationMillis = requestedDurationMillis,
+                    reviewedItem = item
+                )
+                if (refreshedExchange == null || termError != null) {
+                    synchronized(repoLock) {
+                        pendingSubmissionKeys.remove(submissionKey)
+                    }
+                    onComplete?.invoke(false, termError ?: "Listing borrowing terms are unavailable")
+                    return@addOnSuccessListener
+                }
+
                 fs.collection(COLLECTION_EXCHANGES)
                     .whereEqualTo("borrowerUid", signedInUid)
                     .whereEqualTo("itemId", item.id)
@@ -1519,17 +1713,14 @@ object ExchangeRepository {
                         }
 
                         val writeNow = System.currentTimeMillis()
-                        val exchangeRef = fs.collection(COLLECTION_EXCHANGES).document(newExchange.id)
+                        val exchangeRef = fs.collection(COLLECTION_EXCHANGES).document(refreshedExchange.id)
                         val secretRef = exchangeRef
                             .collection(SUBCOLLECTION_SECRETS)
                             .document(DOC_HANDOVER_SECRET)
                         val dataMap = exchangeToFirestoreMap(
-                            newExchange,
+                            refreshedExchange,
                             includePin = false
-                        ).toMutableMap().apply {
-                            this["createdAt"] = writeNow
-                            this["updatedAt"] = writeNow
-                        }
+                        )
                         val secretMap = handoverSecretToMap(
                             borrowerUid = signedInUid,
                             pin = cleanPin
@@ -1539,7 +1730,7 @@ object ExchangeRepository {
                         batch.set(secretRef, secretMap)
                         batch.commit()
                             .addOnSuccessListener {
-                                val storedExchange = newExchange.copy(
+                                val storedExchange = refreshedExchange.copy(
                                     pin = cleanPin,
                                     createdAtMillis = writeNow,
                                     updatedAtMillis = writeNow
@@ -1684,6 +1875,32 @@ object ExchangeRepository {
         return null
     }
 
+    internal fun milestoneTimestampFieldForAction(action: TransitionAction): String {
+        return when (action) {
+            TransitionAction.ACCEPT -> "acceptedAt"
+            TransitionAction.DECLINE -> "declinedAt"
+            TransitionAction.CONFIRM_HANDOVER -> "handoverAt"
+            TransitionAction.INITIATE_RETURN -> "returnInitiatedAt"
+            TransitionAction.CONFIRM_RETURN -> "completedAt"
+            TransitionAction.CANCEL -> "cancelledAt"
+        }
+    }
+
+    internal fun applyMilestoneTimestampToLocalExchange(
+        item: ExchangeItem,
+        action: TransitionAction,
+        nowMillis: Long
+    ): ExchangeItem {
+        return when (action) {
+            TransitionAction.ACCEPT -> item.copy(acceptedAtMillis = item.acceptedAtMillis ?: nowMillis)
+            TransitionAction.DECLINE -> item.copy(declinedAtMillis = item.declinedAtMillis ?: nowMillis)
+            TransitionAction.CONFIRM_HANDOVER -> item.copy(handoverAtMillis = item.handoverAtMillis ?: nowMillis)
+            TransitionAction.INITIATE_RETURN -> item.copy(returnInitiatedAtMillis = item.returnInitiatedAtMillis ?: nowMillis)
+            TransitionAction.CONFIRM_RETURN -> item.copy(completedAtMillis = item.completedAtMillis ?: nowMillis)
+            TransitionAction.CANCEL -> item.copy(cancelledAtMillis = item.cancelledAtMillis ?: nowMillis)
+        }
+    }
+
     internal fun buildTransitionUpdates(
         action: TransitionAction,
         targetStatus: ExchangeStatus,
@@ -1710,6 +1927,34 @@ object ExchangeRepository {
                 updates["handoverVerificationMethod"] = verificationMethod.name
             }
         }
+        return updates
+    }
+
+    /**
+     * Builds a Firestore status-transition update map using `FieldValue.serverTimestamp()`
+     * for both `updatedAt` and the transition's dedicated milestone field, leaving prior
+     * milestone fields untouched.
+     */
+    internal fun buildFirestoreTransitionUpdates(
+        action: TransitionAction,
+        targetStatus: ExchangeStatus,
+        targetStepIndex: Int,
+        existingHandoverDate: String?,
+        verifiedPin: String? = null,
+        verificationMethod: HandoverVerificationMethod? = null
+    ): Map<String, Any> {
+        val updates = buildTransitionUpdates(
+            action = action,
+            targetStatus = targetStatus,
+            targetStepIndex = targetStepIndex,
+            updatedAtMillis = 0L,
+            existingHandoverDate = existingHandoverDate,
+            verifiedPin = verifiedPin,
+            verificationMethod = verificationMethod
+        ).toMutableMap()
+        val serverTimestamp = FieldValue.serverTimestamp()
+        updates["updatedAt"] = serverTimestamp
+        updates[milestoneTimestampFieldForAction(action)] = serverTimestamp
         return updates
     }
 
@@ -1868,12 +2113,17 @@ object ExchangeRepository {
                 } else {
                     item.handoverDate
                 }
-                exchangeList[idx] = item.copy(
-                    status = spec.targetStatus,
-                    currentStepIndex = spec.targetStepIndex,
-                    handoverDate = updatedHandoverDate,
-                    updatedAtMillis = now
+                val updatedItem = applyMilestoneTimestampToLocalExchange(
+                    item = item.copy(
+                        status = spec.targetStatus,
+                        currentStepIndex = spec.targetStepIndex,
+                        handoverDate = updatedHandoverDate,
+                        updatedAtMillis = now
+                    ),
+                    action = action,
+                    nowMillis = now
                 )
+                exchangeList[idx] = updatedItem
                 null
             }
             if (validationError != null) {
@@ -2010,23 +2260,26 @@ object ExchangeRepository {
 
             val parsedItem = docToExchangeItem(snapshot, signedInUid)
             if (parsedItem != null) {
-                updatedServerExchange = parsedItem.copy(
-                    status = spec.targetStatus,
-                    currentStepIndex = spec.targetStepIndex,
-                    handoverDate = if (spec.targetStatus == ExchangeStatus.BORROWED && parsedItem.handoverDate.isBlank()) {
-                        "Just now"
-                    } else {
-                        parsedItem.handoverDate
-                    },
-                    updatedAtMillis = now
+                updatedServerExchange = applyMilestoneTimestampToLocalExchange(
+                    item = parsedItem.copy(
+                        status = spec.targetStatus,
+                        currentStepIndex = spec.targetStepIndex,
+                        handoverDate = if (spec.targetStatus == ExchangeStatus.BORROWED && parsedItem.handoverDate.isBlank()) {
+                            "Just now"
+                        } else {
+                            parsedItem.handoverDate
+                        },
+                        updatedAtMillis = now
+                    ),
+                    action = action,
+                    nowMillis = now
                 )
             }
 
-            val updates = buildTransitionUpdates(
+            val updates = buildFirestoreTransitionUpdates(
                 action = action,
                 targetStatus = spec.targetStatus,
                 targetStepIndex = spec.targetStepIndex,
-                updatedAtMillis = now,
                 existingHandoverDate = snapshot.getString("handoverDate"),
                 verifiedPin = enteredPin,
                 verificationMethod = verificationMethod
@@ -2082,7 +2335,7 @@ object ExchangeRepository {
         }.addOnSuccessListener {
             synchronized(repoLock) {
                 pendingTransitionIds.remove(id)
-                updateLocalExchangeCacheLocked(id, spec, updatedAtMillis = now)
+                updateLocalExchangeCacheLocked(id, action, spec, updatedAtMillis = now)
             }
             updatedServerExchange?.let { updatedExchange ->
                 NotificationRepository.publishExchangeNotification(
@@ -2153,25 +2406,34 @@ object ExchangeRepository {
 
     private fun updateLocalExchangeCacheLocked(
         id: String,
+        action: TransitionAction,
         spec: TransitionSpec,
         updatedAtMillis: Long = System.currentTimeMillis()
     ) {
         val handoverValue = if (spec.targetStatus == ExchangeStatus.BORROWED) "Just now" else null
 
         remoteBorrowMap[id]?.let { (createdAt, item) ->
-            remoteBorrowMap[id] = createdAt to item.copy(
-                status = spec.targetStatus,
-                currentStepIndex = spec.targetStepIndex,
-                handoverDate = item.handoverDate.ifBlank { handoverValue.orEmpty() },
-                updatedAtMillis = updatedAtMillis
+            remoteBorrowMap[id] = createdAt to applyMilestoneTimestampToLocalExchange(
+                item = item.copy(
+                    status = spec.targetStatus,
+                    currentStepIndex = spec.targetStepIndex,
+                    handoverDate = item.handoverDate.ifBlank { handoverValue.orEmpty() },
+                    updatedAtMillis = updatedAtMillis
+                ),
+                action = action,
+                nowMillis = updatedAtMillis
             )
         }
         remoteLendMap[id]?.let { (createdAt, item) ->
-            remoteLendMap[id] = createdAt to item.copy(
-                status = spec.targetStatus,
-                currentStepIndex = spec.targetStepIndex,
-                handoverDate = item.handoverDate.ifBlank { handoverValue.orEmpty() },
-                updatedAtMillis = updatedAtMillis
+            remoteLendMap[id] = createdAt to applyMilestoneTimestampToLocalExchange(
+                item = item.copy(
+                    status = spec.targetStatus,
+                    currentStepIndex = spec.targetStepIndex,
+                    handoverDate = item.handoverDate.ifBlank { handoverValue.orEmpty() },
+                    updatedAtMillis = updatedAtMillis
+                ),
+                action = action,
+                nowMillis = updatedAtMillis
             )
         }
 
@@ -2182,15 +2444,19 @@ object ExchangeRepository {
             val idx = exchangeList.indexOfFirst { it.id == id }
             if (idx != -1) {
                 val item = exchangeList[idx]
-                exchangeList[idx] = item.copy(
-                    status = spec.targetStatus,
-                    currentStepIndex = spec.targetStepIndex,
-                    handoverDate = if (handoverValue != null && item.handoverDate.isBlank()) {
-                        handoverValue
-                    } else {
-                        item.handoverDate
-                    },
-                    updatedAtMillis = updatedAtMillis
+                exchangeList[idx] = applyMilestoneTimestampToLocalExchange(
+                    item = item.copy(
+                        status = spec.targetStatus,
+                        currentStepIndex = spec.targetStepIndex,
+                        handoverDate = if (handoverValue != null && item.handoverDate.isBlank()) {
+                            handoverValue
+                        } else {
+                            item.handoverDate
+                        },
+                        updatedAtMillis = updatedAtMillis
+                    ),
+                    action = action,
+                    nowMillis = updatedAtMillis
                 )
             }
         }

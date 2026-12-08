@@ -12,8 +12,8 @@ import java.util.concurrent.TimeUnit
 /**
  * Canonical borrowing-duration policy parsed from a listing's `maxDuration` label.
  *
- * When [isFlexible] is `true`, [maxDurationMillis] is `null` because the lender imposed
- * no fixed maximum duration.
+ * When [isFlexible] is `true`, [maxDurationMillis] represents the standardized campus maximum
+ * window ([TimeManagementHelper.FLEXIBLE_MAX_DURATION_MILLIS], 7 days) matching UI choices.
  */
 data class BorrowDurationSpec(
     val canonicalLabel: String,
@@ -47,8 +47,14 @@ object TimeManagementHelper {
     const val MILLIS_PER_HOUR: Long = 3_600_000L
     const val MILLIS_PER_DAY: Long = 86_400_000L
 
+    /** Minimum permitted borrowing duration matching the shortest UI choice (`"2 hours"`). */
+    const val MIN_BORROW_DURATION_MILLIS: Long = 2L * MILLIS_PER_HOUR
+
     /** Campus peer-lending upper bound represented by the `"A Few Hours"` duration chip. */
     const val FEW_HOURS_DURATION_MILLIS: Long = 6L * MILLIS_PER_HOUR
+
+    /** Standardized maximum borrowing duration for `"Flexible"` listings (`7 days`). */
+    const val FLEXIBLE_MAX_DURATION_MILLIS: Long = 7L * MILLIS_PER_DAY
 
     const val LABEL_A_FEW_HOURS = "A Few Hours"
     const val LABEL_ONE_DAY = "1 Day"
@@ -116,7 +122,7 @@ object TimeManagementHelper {
         ),
         "flexible" to BorrowDurationSpec(
             canonicalLabel = LABEL_FLEXIBLE,
-            maxDurationMillis = null,
+            maxDurationMillis = FLEXIBLE_MAX_DURATION_MILLIS,
             isFlexible = true
         )
     )
@@ -141,12 +147,11 @@ object TimeManagementHelper {
     }
 
     /**
-     * Returns `true` when [proposedReturnAtMillis] is a valid future timestamp relative to [startMillis]
-     * and falls within the listing's [durationLabel] policy.
+     * Returns `true` when [proposedReturnAtMillis] is at least [MIN_BORROW_DURATION_MILLIS]
+     * (2 hours) after [startMillis] and within the listing's [durationLabel] policy.
      *
-     * `"Flexible"` permits any valid future return timestamp (`proposedReturnAtMillis > startMillis`).
-     * Unrecognized, null, or blank duration labels, non-positive timestamps, or past/zero-length
-     * intervals return `false`.
+     * Unrecognized, null, or blank duration labels, non-positive timestamps, or durations outside
+     * `[2 hours, maxDurationMillis]` return `false`.
      */
     fun isReturnWithinPermittedDuration(
         durationLabel: String?,
@@ -158,10 +163,9 @@ object TimeManagementHelper {
         if (proposedReturnAtMillis <= startMillis) return false
 
         val spec = parseBorrowDuration(durationLabel) ?: return false
-        if (spec.isFlexible) return true
-
         val maxDurationMillis = spec.maxDurationMillis ?: return false
-        return (proposedReturnAtMillis - startMillis) <= maxDurationMillis
+        val requestedSpan = proposedReturnAtMillis - startMillis
+        return requestedSpan >= MIN_BORROW_DURATION_MILLIS && requestedSpan <= maxDurationMillis
     }
 
     /**
