@@ -55,5 +55,8 @@ data class ExchangeItem(
     val handoverAtMillis: Long? = null,
     val returnInitiatedAtMillis: Long? = null,
     val completedAtMillis: Long? = null,
-    val cancelledAtMillis: Long? = null
+    val cancelledAtMillis: Long? = null,
+    val borrowerAcknowledged: Boolean = false,
+    val borrowerAcknowledgementVersion: String = "",
+    val borrowerAcknowledgedAtMillis: Long? = null
 )

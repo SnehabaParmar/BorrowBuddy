@@ -40,6 +40,15 @@ service cloud.firestore {
           && hasAcceptedCurrentPolicyFields(get(/databases/$(database)/documents/users/$(userId)).data);
     }
 
+    function hasValidBorrowerAcknowledgementOnCreate(data) {
+      return ('borrowerAcknowledged' in data)
+          && data.borrowerAcknowledged == true
+          && ('borrowerAcknowledgementVersion' in data)
+          && data.borrowerAcknowledgementVersion == currentLegalPolicyVersion()
+          && ('borrowerAcknowledgedAt' in data)
+          && data.borrowerAcknowledgedAt == request.time;
+    }
+
     // 1. Private User Documents: users/{userId}
     // Contains sensitive private account data: email, accountStatus, createdAt, legal policy acceptance
     match /users/{userId} {
@@ -424,6 +433,7 @@ service cloud.firestore {
                     && !('handoverVerificationMethod' in request.resource.data)
                     && isItemAvailableAndUnlocked(request.resource.data.itemId, request.resource.data.ownerUid)
                     && hasAcceptedCurrentPolicies(request.auth.uid)
+                    && hasValidBorrowerAcknowledgementOnCreate(request.resource.data)
                     && hasValidExchangeTermsMatchingItem(request.resource.data.itemId, request.resource.data)
                     && hasValidHandoverSecretAfterCreate(exchangeId, request.auth.uid);
 

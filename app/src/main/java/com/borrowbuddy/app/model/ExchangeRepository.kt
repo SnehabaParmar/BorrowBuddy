@@ -1109,8 +1109,13 @@ object ExchangeRepository {
             "status" to item.status.name,
             "currentStepIndex" to item.currentStepIndex,
             "createdAt" to createdAtMillis,
-            "updatedAt" to updatedAtMillis
+            "updatedAt" to updatedAtMillis,
+            "borrowerAcknowledged" to item.borrowerAcknowledged,
+            "borrowerAcknowledgementVersion" to item.borrowerAcknowledgementVersion
         )
+        item.borrowerAcknowledgedAtMillis?.takeIf { it > 0L }?.let { ackMs ->
+            map["borrowerAcknowledgedAt"] = ackMs
+        }
         if (includePin) {
             map["pin"] = item.pin
         }
@@ -1122,7 +1127,8 @@ object ExchangeRepository {
 
     /**
      * Serializes a newly created remote exchange document with server-authoritative
-     * `createdAt` and `updatedAt` transforms and no plaintext handover PIN or pre-seeded milestones.
+     * `createdAt`, `updatedAt`, and `borrowerAcknowledgedAt` transforms and no plaintext
+     * handover PIN or pre-seeded milestones.
      */
     internal fun exchangeToFirestoreMap(
         item: ExchangeItem,
@@ -1135,6 +1141,13 @@ object ExchangeRepository {
         val serverTimestamp = FieldValue.serverTimestamp()
         map["createdAt"] = serverTimestamp
         map["updatedAt"] = serverTimestamp
+        map["borrowerAcknowledged"] = item.borrowerAcknowledged
+        map["borrowerAcknowledgementVersion"] = if (item.borrowerAcknowledged) {
+            item.borrowerAcknowledgementVersion.trim().ifBlank { LegalDocuments.CURRENT_POLICY_VERSION }
+        } else {
+            item.borrowerAcknowledgementVersion.trim()
+        }
+        map["borrowerAcknowledgedAt"] = serverTimestamp
         return map
     }
 
@@ -1171,6 +1184,9 @@ object ExchangeRepository {
         val returnInitiatedAtMillis = parsePositiveMillis(data["returnInitiatedAt"])
         val completedAtMillis = parsePositiveMillis(data["completedAt"])
         val cancelledAtMillis = parsePositiveMillis(data["cancelledAt"])
+        val borrowerAcknowledged = (data["borrowerAcknowledged"] as? Boolean) ?: false
+        val borrowerAcknowledgementVersion = (data["borrowerAcknowledgementVersion"] as? String)?.trim().orEmpty()
+        val borrowerAcknowledgedAtMillis = parsePositiveMillis(data["borrowerAcknowledgedAt"])
 
         return ExchangeItem(
             id = id,
@@ -1207,7 +1223,10 @@ object ExchangeRepository {
             handoverAtMillis = handoverAtMillis,
             returnInitiatedAtMillis = returnInitiatedAtMillis,
             completedAtMillis = completedAtMillis,
-            cancelledAtMillis = cancelledAtMillis
+            cancelledAtMillis = cancelledAtMillis,
+            borrowerAcknowledged = borrowerAcknowledged,
+            borrowerAcknowledgementVersion = borrowerAcknowledgementVersion,
+            borrowerAcknowledgedAtMillis = borrowerAcknowledgedAtMillis
         )
     }
 
@@ -1412,6 +1431,14 @@ object ExchangeRepository {
         return validateRequestedBorrowDuration(maxDurationLabel, requestedDurationMillis)
     }
 
+    internal fun validateBorrowerAcknowledgement(borrowerAcknowledged: Boolean): String? {
+        return if (borrowerAcknowledged) {
+            null
+        } else {
+            "Please review and acknowledge the item and borrowing conditions before submitting your request."
+        }
+    }
+
     internal fun validateReviewedListingMatchesLatest(
         reviewedItem: CampusItem,
         latestItem: CampusItem
@@ -1486,6 +1513,12 @@ object ExchangeRepository {
         if (cleanTitle.isEmpty()) {
             return null to "This listing is no longer available"
         }
+        val acknowledged = templateExchange.borrowerAcknowledged
+        val acknowledgementVersion = if (acknowledged) {
+            templateExchange.borrowerAcknowledgementVersion.trim().ifBlank { LegalDocuments.CURRENT_POLICY_VERSION }
+        } else {
+            ""
+        }
         val refreshedExchange = templateExchange.copy(
             itemId = latestItem.id,
             title = cleanTitle,
@@ -1500,7 +1533,9 @@ object ExchangeRepository {
             isFree = latestItem.isFree,
             securityDeposit = latestItem.securityDeposit.ifBlank { "None" },
             expectedReturnDate = cleanReturnTime,
-            requestedDurationMillis = requestedDurationMillis
+            requestedDurationMillis = requestedDurationMillis,
+            borrowerAcknowledged = acknowledged,
+            borrowerAcknowledgementVersion = acknowledgementVersion
         )
         return refreshedExchange to null
     }
@@ -1514,6 +1549,46 @@ object ExchangeRepository {
         requestedDurationMillis: Long? = null,
         onComplete: ((Boolean, String?) -> Unit)? = null
     ): ExchangeItem {
+        return submitBorrowRequestInternal(
+            item = item,
+            returnTime = returnTime,
+            borrowerNote = borrowerNote,
+            pin = pin,
+            requestedDurationMillis = requestedDurationMillis,
+            borrowerAcknowledged = false,
+            onComplete = onComplete
+        )
+    }
+
+    fun addBorrowRequest(
+        item: CampusItem,
+        returnTime: String,
+        borrowerNote: String,
+        pin: String,
+        requestedDurationMillis: Long? = null,
+        borrowerAcknowledged: Boolean,
+        onComplete: ((Boolean, String?) -> Unit)? = null
+    ): ExchangeItem {
+        return submitBorrowRequestInternal(
+            item = item,
+            returnTime = returnTime,
+            borrowerNote = borrowerNote,
+            pin = pin,
+            requestedDurationMillis = requestedDurationMillis,
+            borrowerAcknowledged = borrowerAcknowledged,
+            onComplete = onComplete
+        )
+    }
+
+    private fun submitBorrowRequestInternal(
+        item: CampusItem,
+        returnTime: String,
+        borrowerNote: String,
+        pin: String,
+        requestedDurationMillis: Long?,
+        borrowerAcknowledged: Boolean,
+        onComplete: ((Boolean, String?) -> Unit)?
+    ): ExchangeItem {
         val currentProfile = StudentProfileRepository.getCurrentUserProfile()
         val currentAuth = try { auth?.currentUser } catch (_: Exception) { null }
         val borrowerUid = currentAuth?.uid?.takeIf { it.isNotBlank() } ?: currentProfile.id
@@ -1521,6 +1596,7 @@ object ExchangeRepository {
         val remoteUrl = item.primaryImageUrl.ifBlank { item.imageUri }
         val now = System.currentTimeMillis()
         val effectiveDurationLabel = item.maxDuration.ifBlank { TimeManagementHelper.LABEL_UP_TO_THREE_DAYS }
+        val ackVersion = if (borrowerAcknowledged) LegalDocuments.CURRENT_POLICY_VERSION else ""
 
         val fs = firestore
         val isRemoteSession = fs != null && isFirebaseAvailable
@@ -1556,10 +1632,18 @@ object ExchangeRepository {
             pin = pin,
             requestedDurationMillis = validDurationMillis,
             createdAtMillis = now,
-            updatedAtMillis = now
+            updatedAtMillis = now,
+            borrowerAcknowledged = borrowerAcknowledged,
+            borrowerAcknowledgementVersion = ackVersion,
+            borrowerAcknowledgedAtMillis = if (borrowerAcknowledged) now else null
         )
 
         if (isRemoteSession) {
+            val ackError = validateBorrowerAcknowledgement(borrowerAcknowledged)
+            if (ackError != null) {
+                onComplete?.invoke(false, ackError)
+                return newExchange
+            }
             val remoteDurationError = validateRemoteBorrowDuration(effectiveDurationLabel, requestedDurationMillis)
             if (remoteDurationError != null) {
                 onComplete?.invoke(false, remoteDurationError)
@@ -1694,6 +1778,14 @@ object ExchangeRepository {
                     onComplete?.invoke(false, termError ?: "Listing borrowing terms are unavailable")
                     return@addOnSuccessListener
                 }
+                val ackGuardError = validateBorrowerAcknowledgement(refreshedExchange.borrowerAcknowledged)
+                if (ackGuardError != null) {
+                    synchronized(repoLock) {
+                        pendingSubmissionKeys.remove(submissionKey)
+                    }
+                    onComplete?.invoke(false, ackGuardError)
+                    return@addOnSuccessListener
+                }
 
                 fs.collection(COLLECTION_EXCHANGES)
                     .whereEqualTo("borrowerUid", signedInUid)
@@ -1733,7 +1825,11 @@ object ExchangeRepository {
                                 val storedExchange = refreshedExchange.copy(
                                     pin = cleanPin,
                                     createdAtMillis = writeNow,
-                                    updatedAtMillis = writeNow
+                                    updatedAtMillis = writeNow,
+                                    borrowerAcknowledged = true,
+                                    borrowerAcknowledgementVersion = refreshedExchange.borrowerAcknowledgementVersion
+                                        .ifBlank { LegalDocuments.CURRENT_POLICY_VERSION },
+                                    borrowerAcknowledgedAtMillis = writeNow
                                 )
                                 val appliedToActiveSession = applyBorrowRequestCommitSuccess(
                                     signedInUid = signedInUid,
