@@ -19,6 +19,8 @@ object ExchangeRepository {
 
     private const val TAG = "ExchangeRepository"
     const val COLLECTION_EXCHANGES = "exchanges"
+    const val SUBCOLLECTION_SECRETS = "secrets"
+    const val DOC_HANDOVER_SECRET = "handover"
 
     private val repoLock = Any()
     private val listeners = CopyOnWriteArrayList<() -> Unit>()
@@ -53,9 +55,17 @@ object ExchangeRepository {
 
     private val remoteBorrowMap = LinkedHashMap<String, Pair<Long, ExchangeItem>>()
     private val remoteLendMap = LinkedHashMap<String, Pair<Long, ExchangeItem>>()
+    private val hydratedBorrowPins = mutableMapOf<String, String>()
+    private val inFlightBorrowPinHydrations = mutableSetOf<String>()
     private val knownIncomingLendIds = mutableSetOf<String>()
     private val pendingSubmissionKeys = mutableSetOf<String>()
     private val pendingTransitionIds = mutableSetOf<String>()
+
+    private val NON_SECRET_HYDRATION_TERMINAL_STATUSES = setOf(
+        ExchangeStatus.COMPLETED,
+        ExchangeStatus.CANCELLED,
+        ExchangeStatus.DECLINED
+    )
 
     enum class TransitionAction {
         ACCEPT,
@@ -164,6 +174,48 @@ object ExchangeRepository {
         notifyChanges()
     }
 
+    private fun currentAuthUidOrNull(): String? {
+        return try {
+            auth?.currentUser?.uid
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    internal fun isMatchingActiveSession(
+        expectedUid: String,
+        currentAuthUid: String?,
+        currentListeningUid: String?
+    ): Boolean {
+        val cleanExpected = expectedUid.trim()
+        val cleanAuth = currentAuthUid?.trim()?.takeIf { it.isNotEmpty() }
+        val cleanListening = currentListeningUid?.trim()?.takeIf { it.isNotEmpty() }
+        if (cleanExpected.isEmpty()) return false
+        if (cleanAuth != null && cleanAuth != cleanExpected) return false
+        if (cleanListening != null && cleanListening != cleanExpected) return false
+        return cleanAuth == cleanExpected || cleanListening == cleanExpected
+    }
+
+    internal fun configureSessionForUnitTest(
+        uid: String?,
+        exchanges: List<ExchangeItem> = emptyList()
+    ) {
+        synchronized(repoLock) {
+            stopListeningLocked()
+            pendingSubmissionKeys.clear()
+            pendingTransitionIds.clear()
+            knownIncomingLendIds.clear()
+            unseenCategories.clear()
+            listeningUid = uid?.trim()?.takeIf { it.isNotEmpty() }
+            exchangeList.clear()
+            exchangeList.addAll(exchanges)
+            exchanges.filter { it.type == ExchangeType.BORROW && it.borrowerUid == listeningUid }
+                .forEach { item ->
+                    remoteBorrowMap[item.id] = (item.createdAtMillis ?: 0L) to item
+                }
+        }
+    }
+
     private fun stopListeningLocked() {
         borrowListenerRegistration?.remove()
         borrowListenerRegistration = null
@@ -172,6 +224,8 @@ object ExchangeRepository {
         listeningUid = null
         remoteBorrowMap.clear()
         remoteLendMap.clear()
+        hydratedBorrowPins.clear()
+        inFlightBorrowPinHydrations.clear()
     }
 
     /**
@@ -218,13 +272,30 @@ object ExchangeRepository {
                         parsed[exchange.id] = createdAt to exchange
                     }
                     val changed: Boolean
+                    val exchangesNeedingPin = mutableListOf<String>()
                     synchronized(repoLock) {
                         if (listeningUid != currentUid) return@addSnapshotListener
                         remoteBorrowMap.clear()
                         remoteBorrowMap.putAll(parsed)
+                        for ((_, item) in parsed.values) {
+                            val cleanPin = item.pin.trim()
+                            if (cleanPin.isNotEmpty() && HANDOVER_PIN_REGEX.matches(cleanPin)) {
+                                hydratedBorrowPins[item.id] = cleanPin
+                            } else if (item.type == ExchangeType.BORROW &&
+                                item.borrowerUid == currentUid &&
+                                item.status !in NON_SECRET_HYDRATION_TERMINAL_STATUSES &&
+                                !hydratedBorrowPins.containsKey(item.id) &&
+                                inFlightBorrowPinHydrations.add(item.id)
+                            ) {
+                                exchangesNeedingPin.add(item.id)
+                            }
+                        }
                         changed = rebuildExchangeListLocked(currentUid)
                     }
                     if (changed) notifyChanges()
+                    exchangesNeedingPin.forEach { exchangeId ->
+                        hydrateBorrowPinFromSecret(fs, currentUid, exchangeId)
+                    }
                 }
 
             lendListenerRegistration = fs.collection(COLLECTION_EXCHANGES)
@@ -267,7 +338,22 @@ object ExchangeRepository {
             .sortedByDescending { it.first }
             .map { (_, item) ->
                 val resolvedType = resolveExchangeType(item.ownerUid, item.borrowerUid, currentUid) ?: item.type
-                if (resolvedType == item.type) item else item.copy(type = resolvedType)
+                val hydratedPin = if (resolvedType == ExchangeType.BORROW &&
+                    item.borrowerUid == currentUid &&
+                    item.pin.isBlank()
+                ) {
+                    hydratedBorrowPins[item.id].orEmpty()
+                } else {
+                    ""
+                }
+                if (resolvedType == item.type && hydratedPin.isEmpty()) {
+                    item
+                } else {
+                    item.copy(
+                        type = resolvedType,
+                        pin = if (hydratedPin.isNotEmpty()) hydratedPin else item.pin
+                    )
+                }
             }
             .distinctBy { it.id }
 
@@ -275,6 +361,210 @@ object ExchangeRepository {
         exchangeList.clear()
         exchangeList.addAll(sortedNormalized)
         return true
+    }
+
+    internal fun applyHydratedBorrowPinOutcome(
+        expectedUid: String,
+        currentAuthUid: String?,
+        exchangeId: String,
+        resolvedPin: String?,
+        errorMessage: String? = null,
+        onComplete: ((String?, String?) -> Unit)? = null
+    ): Boolean {
+        var changed = false
+        val cleanPin = resolvedPin?.trim().orEmpty()
+        val hasValidPin = HANDOVER_PIN_REGEX.matches(cleanPin)
+        val sameSession = synchronized(repoLock) {
+            inFlightBorrowPinHydrations.remove(exchangeId)
+            if (!isMatchingActiveSession(expectedUid, currentAuthUid, listeningUid)) {
+                return@synchronized false
+            }
+            if (hasValidPin) {
+                hydratedBorrowPins[exchangeId] = cleanPin
+                if (listeningUid == expectedUid) {
+                    changed = rebuildExchangeListLocked(expectedUid)
+                } else {
+                    val idx = exchangeList.indexOfFirst {
+                        it.id == exchangeId && it.borrowerUid == expectedUid && it.type == ExchangeType.BORROW
+                    }
+                    if (idx != -1 && exchangeList[idx].pin != cleanPin) {
+                        exchangeList[idx] = exchangeList[idx].copy(pin = cleanPin)
+                        changed = true
+                    }
+                }
+            }
+            true
+        }
+        if (!sameSession) {
+            return false
+        }
+        if (hasValidPin) {
+            if (changed) notifyChanges()
+            onComplete?.invoke(cleanPin, null)
+        } else {
+            onComplete?.invoke(null, errorMessage ?: "Handover PIN is unavailable for this exchange.")
+        }
+        return true
+    }
+
+    private fun hydrateBorrowPinFromSecret(
+        fs: FirebaseFirestore,
+        expectedUid: String,
+        exchangeId: String,
+        onComplete: ((String?, String?) -> Unit)? = null
+    ) {
+        fs.collection(COLLECTION_EXCHANGES)
+            .document(exchangeId)
+            .collection(SUBCOLLECTION_SECRETS)
+            .document(DOC_HANDOVER_SECRET)
+            .get()
+            .addOnSuccessListener { secretSnap ->
+                val secretUid = secretSnap.getString("borrowerUid")?.trim().orEmpty()
+                val secretPin = secretSnap.getString("pin")?.trim().orEmpty()
+                if (secretSnap.exists() &&
+                    secretUid == expectedUid &&
+                    HANDOVER_PIN_REGEX.matches(secretPin)
+                ) {
+                    applyHydratedBorrowPinOutcome(
+                        expectedUid = expectedUid,
+                        currentAuthUid = currentAuthUidOrNull(),
+                        exchangeId = exchangeId,
+                        resolvedPin = secretPin,
+                        onComplete = onComplete
+                    )
+                    return@addOnSuccessListener
+                }
+
+                val authUidBeforeLegacy = currentAuthUidOrNull()
+                val stillSameSession = synchronized(repoLock) {
+                    val matches = isMatchingActiveSession(expectedUid, authUidBeforeLegacy, listeningUid)
+                    if (!matches) {
+                        inFlightBorrowPinHydrations.remove(exchangeId)
+                    }
+                    matches
+                }
+                if (!stillSameSession) {
+                    return@addOnSuccessListener
+                }
+
+                // Legacy fallback: pre-CRIT-2 exchanges stored PIN on the parent document
+                fs.collection(COLLECTION_EXCHANGES)
+                    .document(exchangeId)
+                    .get()
+                    .addOnSuccessListener { parentSnap ->
+                        val parentBorrowerUid = parentSnap.getString("borrowerUid")?.trim().orEmpty()
+                        val legacyPin = parentSnap.getString("pin")?.trim().orEmpty()
+                        val validLegacyPin = if (parentSnap.exists() &&
+                            parentBorrowerUid == expectedUid &&
+                            HANDOVER_PIN_REGEX.matches(legacyPin)
+                        ) {
+                            legacyPin
+                        } else {
+                            null
+                        }
+                        applyHydratedBorrowPinOutcome(
+                            expectedUid = expectedUid,
+                            currentAuthUid = currentAuthUidOrNull(),
+                            exchangeId = exchangeId,
+                            resolvedPin = validLegacyPin,
+                            errorMessage = "Handover PIN is unavailable for this exchange.",
+                            onComplete = onComplete
+                        )
+                    }
+                    .addOnFailureListener {
+                        applyHydratedBorrowPinOutcome(
+                            expectedUid = expectedUid,
+                            currentAuthUid = currentAuthUidOrNull(),
+                            exchangeId = exchangeId,
+                            resolvedPin = null,
+                            errorMessage = "Unable to load handover pass right now. Please check your connection and try again.",
+                            onComplete = onComplete
+                        )
+                    }
+            }
+            .addOnFailureListener {
+                applyHydratedBorrowPinOutcome(
+                    expectedUid = expectedUid,
+                    currentAuthUid = currentAuthUidOrNull(),
+                    exchangeId = exchangeId,
+                    resolvedPin = null,
+                    errorMessage = "Unable to load handover pass right now. Please check your connection and try again.",
+                    onComplete = onComplete
+                )
+            }
+    }
+
+    /**
+     * Returns an already-cached handover PIN for [exchangeId] only when the signed-in user is
+     * viewing their own borrow exchange, or `null` if not yet hydrated or if the user is owner.
+     */
+    fun getCachedBorrowPin(exchangeId: String): String? {
+        val cleanId = exchangeId.trim()
+        if (cleanId.isBlank()) return null
+        val signedInUid = currentAuthUidOrNull()
+        return synchronized(repoLock) {
+            val item = exchangeList.find { it.id == cleanId }
+            if (item != null) {
+                if (item.type != ExchangeType.BORROW) return@synchronized null
+                if (signedInUid != null && item.borrowerUid != signedInUid) return@synchronized null
+                val itemPin = item.pin.trim()
+                if (HANDOVER_PIN_REGEX.matches(itemPin)) return@synchronized itemPin
+            }
+            if (signedInUid == null && listeningUid == null) return@synchronized null
+            hydratedBorrowPins[cleanId]?.takeIf { HANDOVER_PIN_REGEX.matches(it) }
+        }
+    }
+
+    /**
+     * Fetches or returns the cached borrower-only handover PIN for [exchangeId].
+     * Never exposes the secret subdocument to item owners.
+     */
+    fun fetchHandoverPinForBorrower(
+        exchangeId: String,
+        onComplete: (String?, String?) -> Unit
+    ) {
+        val cleanId = exchangeId.trim()
+        if (cleanId.isBlank()) {
+            onComplete(null, "Exchange ID is missing")
+            return
+        }
+
+        val fs = firestore
+        val signedInUid = try { auth?.currentUser?.uid } catch (_: Exception) { null }
+        val cachedLookup = synchronized(repoLock) {
+            val currentItem = exchangeList.find { it.id == cleanId }
+            if (currentItem != null) {
+                if (signedInUid != null && currentItem.borrowerUid != signedInUid) {
+                    return@synchronized Pair<String?, String?>(null, "Only the borrower can view the handover PIN")
+                }
+                if (currentItem.type == ExchangeType.LEND) {
+                    return@synchronized Pair<String?, String?>(null, "Only the borrower can view the handover PIN")
+                }
+                val itemPin = currentItem.pin.trim()
+                if (HANDOVER_PIN_REGEX.matches(itemPin)) {
+                    return@synchronized Pair(itemPin, null)
+                }
+            }
+            val cachedSecretPin = hydratedBorrowPins[cleanId]?.trim().orEmpty()
+            if (HANDOVER_PIN_REGEX.matches(cachedSecretPin)) {
+                return@synchronized Pair(cachedSecretPin, null)
+            }
+            null
+        }
+        if (cachedLookup != null) {
+            onComplete(cachedLookup.first, cachedLookup.second)
+            return
+        }
+
+        if (fs == null || signedInUid.isNullOrBlank()) {
+            onComplete(null, "Handover PIN is unavailable")
+            return
+        }
+
+        synchronized(repoLock) {
+            inFlightBorrowPinHydrations.add(cleanId)
+        }
+        hydrateBorrowPinFromSecret(fs, signedInUid, cleanId, onComplete)
     }
 
     private fun createInitialSeedExchanges(): List<ExchangeItem> = listOf(
@@ -753,10 +1043,12 @@ object ExchangeRepository {
         }
     }
 
+    @JvmOverloads
     fun exchangeToMap(
         item: ExchangeItem,
         createdAtMillis: Long = System.currentTimeMillis(),
-        updatedAtMillis: Long = createdAtMillis
+        updatedAtMillis: Long = createdAtMillis,
+        includePin: Boolean = true
     ): Map<String, Any> {
         val remoteImageUri = item.imageUri.trim().takeIf { it.startsWith("https://", ignoreCase = true) }.orEmpty()
         val map = hashMapOf<String, Any>(
@@ -783,14 +1075,33 @@ object ExchangeRepository {
             "borrowerNote" to item.borrowerNote,
             "status" to item.status.name,
             "currentStepIndex" to item.currentStepIndex,
-            "pin" to item.pin,
             "createdAt" to createdAtMillis,
             "updatedAt" to updatedAtMillis
         )
+        if (includePin) {
+            map["pin"] = item.pin
+        }
         item.requestedDurationMillis?.takeIf { it > 0L }?.let { durationMs ->
             map["requestedDurationMillis"] = durationMs
         }
         return map
+    }
+
+    internal fun exchangeToFirestoreMap(
+        item: ExchangeItem,
+        includePin: Boolean = false
+    ): Map<String, Any> {
+        return exchangeToMap(
+            item = item,
+            includePin = includePin
+        )
+    }
+
+    fun handoverSecretToMap(borrowerUid: String, pin: String): Map<String, Any> {
+        return hashMapOf(
+            "borrowerUid" to borrowerUid,
+            "pin" to pin
+        )
     }
 
     fun mapToExchangeItem(id: String, data: Map<String, Any>?, currentUserUid: String): ExchangeItem? {
@@ -1137,6 +1448,11 @@ object ExchangeRepository {
             onComplete?.invoke(false, "You cannot borrow your own listing")
             return newExchange
         }
+        val cleanPin = newExchange.pin.trim()
+        if (!HANDOVER_PIN_REGEX.matches(cleanPin)) {
+            onComplete?.invoke(false, "A valid 4-digit handover PIN is required")
+            return newExchange
+        }
 
         val submissionKey = "${signedInUid}::${item.id}"
         val blockedReason = synchronized(repoLock) {
@@ -1203,30 +1519,48 @@ object ExchangeRepository {
                         }
 
                         val writeNow = System.currentTimeMillis()
-                        val dataMap = exchangeToMap(newExchange, createdAtMillis = writeNow, updatedAtMillis = writeNow)
-                        fs.collection(COLLECTION_EXCHANGES).document(newExchange.id).set(dataMap)
+                        val exchangeRef = fs.collection(COLLECTION_EXCHANGES).document(newExchange.id)
+                        val secretRef = exchangeRef
+                            .collection(SUBCOLLECTION_SECRETS)
+                            .document(DOC_HANDOVER_SECRET)
+                        val dataMap = exchangeToFirestoreMap(
+                            newExchange,
+                            includePin = false
+                        ).toMutableMap().apply {
+                            this["createdAt"] = writeNow
+                            this["updatedAt"] = writeNow
+                        }
+                        val secretMap = handoverSecretToMap(
+                            borrowerUid = signedInUid,
+                            pin = cleanPin
+                        )
+                        val batch = fs.batch()
+                        batch.set(exchangeRef, dataMap)
+                        batch.set(secretRef, secretMap)
+                        batch.commit()
                             .addOnSuccessListener {
                                 val storedExchange = newExchange.copy(
+                                    pin = cleanPin,
                                     createdAtMillis = writeNow,
                                     updatedAtMillis = writeNow
                                 )
-                                synchronized(repoLock) {
-                                    pendingSubmissionKeys.remove(submissionKey)
-                                    if (listeningUid == signedInUid) {
-                                        remoteBorrowMap[storedExchange.id] = writeNow to storedExchange
-                                        rebuildExchangeListLocked(signedInUid)
-                                    } else if (exchangeList.none { it.id == storedExchange.id }) {
-                                        exchangeList.add(0, storedExchange)
-                                    }
-                                    unseenCategories.add("BORROW_PENDING")
-                                }
-                                NotificationRepository.publishExchangeNotification(
-                                    exchange = storedExchange,
-                                    newStatus = ExchangeStatus.AWAITING_RESPONSE,
-                                    actorUid = signedInUid
+                                val appliedToActiveSession = applyBorrowRequestCommitSuccess(
+                                    signedInUid = signedInUid,
+                                    currentAuthUid = currentAuthUidOrNull(),
+                                    submissionKey = submissionKey,
+                                    storedExchange = storedExchange,
+                                    cleanPin = cleanPin,
+                                    writeNow = writeNow
                                 )
-                                notifyChanges()
-                                onComplete?.invoke(true, null)
+                                if (appliedToActiveSession) {
+                                    NotificationRepository.publishExchangeNotification(
+                                        exchange = storedExchange,
+                                        newStatus = ExchangeStatus.AWAITING_RESPONSE,
+                                        actorUid = signedInUid
+                                    )
+                                    notifyChanges()
+                                    onComplete?.invoke(true, null)
+                                }
                             }
                             .addOnFailureListener { e ->
                                 synchronized(repoLock) {
@@ -1250,6 +1584,31 @@ object ExchangeRepository {
             }
 
         return newExchange
+    }
+
+    internal fun applyBorrowRequestCommitSuccess(
+        signedInUid: String,
+        currentAuthUid: String?,
+        submissionKey: String,
+        storedExchange: ExchangeItem,
+        cleanPin: String,
+        writeNow: Long
+    ): Boolean {
+        return synchronized(repoLock) {
+            pendingSubmissionKeys.remove(submissionKey)
+            if (!isMatchingActiveSession(signedInUid, currentAuthUid, listeningUid)) {
+                return@synchronized false
+            }
+            hydratedBorrowPins[storedExchange.id] = cleanPin
+            if (listeningUid == signedInUid) {
+                remoteBorrowMap[storedExchange.id] = writeNow to storedExchange
+                rebuildExchangeListLocked(signedInUid)
+            } else if (exchangeList.none { it.id == storedExchange.id }) {
+                exchangeList.add(0, storedExchange)
+            }
+            unseenCategories.add("BORROW_PENDING")
+            true
+        }
     }
 
     internal fun validateTransition(
@@ -1291,7 +1650,8 @@ object ExchangeRepository {
         ownerUid: String,
         borrowerUid: String,
         actorUid: String?,
-        verificationMethod: HandoverVerificationMethod?
+        verificationMethod: HandoverVerificationMethod?,
+        requireStoredPinMatch: Boolean = true
     ): String? {
         if (targetExchangeId.isBlank() || snapshotExchangeId.isBlank() || targetExchangeId != snapshotExchangeId) {
             return "Exchange record does not match the verification request"
@@ -1312,12 +1672,14 @@ object ExchangeRepository {
         if (!HANDOVER_PIN_REGEX.matches(enteredPin)) {
             return "Enter a valid 4-digit handover PIN"
         }
-        val cleanStoredPin = storedPin.trim()
-        if (!HANDOVER_PIN_REGEX.matches(cleanStoredPin)) {
-            return "Handover PIN is unavailable for this exchange"
-        }
-        if (enteredPin != cleanStoredPin) {
-            return "Incorrect handover PIN. Please verify the borrower's pass and try again."
+        if (requireStoredPinMatch) {
+            val cleanStoredPin = storedPin.trim()
+            if (!HANDOVER_PIN_REGEX.matches(cleanStoredPin)) {
+                return "Handover PIN is unavailable for this exchange"
+            }
+            if (enteredPin != cleanStoredPin) {
+                return "Incorrect handover PIN. Please verify the borrower's pass and try again."
+            }
         }
         return null
     }
@@ -1536,16 +1898,18 @@ object ExchangeRepository {
             val current = exchangeList.find { it.id == id }
                 ?: return@synchronized "Exchange not found"
             val err = if (action == TransitionAction.CONFIRM_HANDOVER) {
+                val cachedLegacyPin = current.pin.trim()
                 validateHandoverVerification(
                     targetExchangeId = id,
                     snapshotExchangeId = current.id,
                     enteredPin = enteredPin.orEmpty(),
-                    storedPin = current.pin,
+                    storedPin = cachedLegacyPin,
                     currentStatus = current.status,
                     ownerUid = current.ownerUid,
                     borrowerUid = current.borrowerUid,
                     actorUid = signedInUid,
-                    verificationMethod = verificationMethod
+                    verificationMethod = verificationMethod,
+                    requireStoredPinMatch = cachedLegacyPin.isNotEmpty()
                 )
             } else {
                 validateTransition(action, current.status, current.ownerUid, current.borrowerUid, signedInUid)
@@ -1573,7 +1937,8 @@ object ExchangeRepository {
             val borrowerUid = snapshot.getString("borrowerUid").orEmpty().trim()
             val currentStatus = parseStatus(snapshot.getString("status"))
             val validationError = if (action == TransitionAction.CONFIRM_HANDOVER) {
-                val serverPin = snapshot.getString("pin").orEmpty()
+                val serverPin = snapshot.getString("pin")?.trim().orEmpty()
+                val hasLegacyServerPin = snapshot.contains("pin") && serverPin.isNotEmpty()
                 validateHandoverVerification(
                     targetExchangeId = id,
                     snapshotExchangeId = snapshot.id,
@@ -1583,7 +1948,8 @@ object ExchangeRepository {
                     ownerUid = ownerUid,
                     borrowerUid = borrowerUid,
                     actorUid = signedInUid,
-                    verificationMethod = verificationMethod
+                    verificationMethod = verificationMethod,
+                    requireStoredPinMatch = hasLegacyServerPin
                 )
             } else {
                 validateTransition(action, currentStatus, ownerUid, borrowerUid, signedInUid)
@@ -1741,6 +2107,8 @@ object ExchangeRepository {
         return when (action) {
             TransitionAction.ACCEPT ->
                 "Permission denied while accepting exchange. The listing may no longer be available, or another exchange may have locked it."
+            TransitionAction.CONFIRM_HANDOVER ->
+                "Incorrect handover PIN or verification failed."
             TransitionAction.CONFIRM_RETURN ->
                 "Permission denied while completing return. Please verify listing ownership and exchange lock state."
             TransitionAction.CANCEL ->

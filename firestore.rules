@@ -274,6 +274,26 @@ service cloud.firestore {
       allow delete: if request.auth != null && resource.data.uid == request.auth.uid;
     }
 
+    function hasValidHandoverSecretAfterCreate(exchangeId, borrowerUid) {
+      let secretPath = /databases/$(database)/documents/exchanges/$(exchangeId)/secrets/handover;
+      return existsAfter(secretPath)
+        && getAfter(secretPath).data.borrowerUid == borrowerUid
+        && getAfter(secretPath).data.pin is string
+        && getAfter(secretPath).data.pin.matches('^[0-9]{4}$');
+    }
+
+    function hasMatchingHandoverPin(exchangeId, existingExchange, submittedPin) {
+      let secretPath = /databases/$(database)/documents/exchanges/$(exchangeId)/secrets/handover;
+      return exists(secretPath)
+        ? (get(secretPath).data.pin is string
+           && get(secretPath).data.pin.matches('^[0-9]{4}$')
+           && submittedPin == get(secretPath).data.pin)
+        : ('pin' in existingExchange
+           && existingExchange.pin is string
+           && existingExchange.pin.size() == 4
+           && submittedPin == existingExchange.pin);
+    }
+
     // 5. Borrow Exchanges: exchanges/{exchangeId}
     match /exchanges/{exchangeId} {
       // Only the borrower or the item owner can read an exchange
@@ -291,12 +311,12 @@ service cloud.firestore {
                     && request.resource.data.itemId.size() > 0
                     && request.resource.data.status == 'AWAITING_RESPONSE'
                     && request.resource.data.currentStepIndex == 1
-                    && request.resource.data.pin is string
-                    && request.resource.data.pin.size() == 4
+                    && !('pin' in request.resource.data)
                     && !('handoverVerifiedPin' in request.resource.data)
                     && !('handoverVerificationMethod' in request.resource.data)
                     && isItemAvailableAndUnlocked(request.resource.data.itemId, request.resource.data.ownerUid)
-                    && hasAcceptedCurrentPolicies(request.auth.uid);
+                    && hasAcceptedCurrentPolicies(request.auth.uid)
+                    && hasValidHandoverSecretAfterCreate(exchangeId, request.auth.uid);
 
       // Only authorized exchange participants can execute valid status transitions;
       // immutable fields (PIN, participants, itemId, pricing, schedule, notes) cannot change;
@@ -307,20 +327,24 @@ service cloud.firestore {
                     && request.resource.data.ownerUid == resource.data.ownerUid
                     && request.resource.data.borrowerUid == resource.data.borrowerUid
                     && request.resource.data.itemId == resource.data.itemId
-                    && request.resource.data.pin == resource.data.pin
+                    && (
+                      (!('pin' in resource.data) && !('pin' in request.resource.data))
+                      || ('pin' in resource.data
+                          && 'pin' in request.resource.data
+                          && request.resource.data.pin == resource.data.pin)
+                    )
                     && (
                       (request.resource.data.status == 'BORROWED'
                         && request.resource.data.diff(resource.data).affectedKeys()
                             .hasOnly(['status', 'currentStepIndex', 'updatedAt', 'handoverDate', 'handoverVerifiedPin', 'handoverVerificationMethod'])
                         && (!('handoverDate' in request.resource.data.diff(resource.data).affectedKeys())
                             || resource.data.get('handoverDate', '') == '')
-                        && resource.data.pin is string
-                        && resource.data.pin.size() == 4
                         && 'handoverVerifiedPin' in request.resource.data.diff(resource.data).affectedKeys()
                         && 'handoverVerificationMethod' in request.resource.data.diff(resource.data).affectedKeys()
                         && request.resource.data.handoverVerifiedPin is string
-                        && request.resource.data.handoverVerifiedPin == resource.data.pin
-                        && request.resource.data.handoverVerificationMethod in ['QR_SCAN', 'MANUAL_OTP'])
+                        && request.resource.data.handoverVerifiedPin.matches('^[0-9]{4}$')
+                        && request.resource.data.handoverVerificationMethod in ['QR_SCAN', 'MANUAL_OTP']
+                        && hasMatchingHandoverPin(exchangeId, resource.data, request.resource.data.handoverVerifiedPin))
                       ||
                       (request.resource.data.status != 'BORROWED'
                         && request.resource.data.diff(resource.data).affectedKeys()
@@ -355,6 +379,31 @@ service cloud.firestore {
                     );
 
       allow delete: if false;
+
+      // Borrower-only handover PIN storage (isolated from owner and shared parent doc)
+      match /secrets/{secretId} {
+        allow get: if request.auth != null
+                   && secretId == 'handover'
+                   && (resource != null
+                       ? resource.data.borrowerUid == request.auth.uid
+                       : (exists(/databases/$(database)/documents/exchanges/$(exchangeId))
+                          && get(/databases/$(database)/documents/exchanges/$(exchangeId)).data.borrowerUid == request.auth.uid));
+
+        allow list: if false;
+
+        allow create: if request.auth != null
+                      && secretId == 'handover'
+                      && request.resource.data.keys().hasOnly(['borrowerUid', 'pin'])
+                      && request.resource.data.borrowerUid == request.auth.uid
+                      && request.resource.data.pin is string
+                      && request.resource.data.pin.matches('^[0-9]{4}$')
+                      && !exists(/databases/$(database)/documents/exchanges/$(exchangeId))
+                      && existsAfter(/databases/$(database)/documents/exchanges/$(exchangeId))
+                      && getAfter(/databases/$(database)/documents/exchanges/$(exchangeId)).data.borrowerUid == request.auth.uid
+                      && getAfter(/databases/$(database)/documents/exchanges/$(exchangeId)).data.status == 'AWAITING_RESPONSE';
+
+        allow update, delete: if false;
+      }
     }
 
     // 6. Notifications: notifications/{notificationId}

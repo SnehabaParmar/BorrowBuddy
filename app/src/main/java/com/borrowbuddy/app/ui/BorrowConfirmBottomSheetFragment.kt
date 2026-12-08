@@ -20,6 +20,7 @@ import com.google.android.material.bottomsheet.BottomSheetDialogFragment
 import com.google.android.material.chip.Chip
 import com.google.android.material.chip.ChipDrawable
 import com.google.android.material.shape.ShapeAppearanceModel
+import java.security.SecureRandom
 
 /**
  * Selectable borrowing-duration option displayed inside [BorrowConfirmBottomSheetFragment].
@@ -50,6 +51,12 @@ class BorrowConfirmBottomSheetFragment(
 ) : BottomSheetDialogFragment() {
 
     companion object {
+        private val secureRandom = SecureRandom()
+
+        internal fun generateHandoverPin(): String {
+            return (1000 + secureRandom.nextInt(9000)).toString()
+        }
+
         private val OPT_2_HOURS = BorrowDurationOption(
             label = "2 hours",
             durationMillis = 2L * TimeManagementHelper.MILLIS_PER_HOUR,
@@ -273,7 +280,7 @@ class BorrowConfirmBottomSheetFragment(
                 }
 
                 val note = etBorrowNote.text?.toString()?.trim().orEmpty()
-                val pin = (1000 + kotlin.random.Random.nextInt(9000)).toString()
+                val pin = generateHandoverPin()
 
                 btnSendBorrowRequest.isEnabled = false
                 btnSendBorrowRequest.text = "Sending..."

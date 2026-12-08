@@ -9,6 +9,7 @@ import com.borrowbuddy.app.MainActivity
 import com.borrowbuddy.app.databinding.FragmentBottomSheetExchangePassBinding
 import com.borrowbuddy.app.model.CampusItem
 import com.borrowbuddy.app.model.ExchangeItem
+import com.borrowbuddy.app.model.ExchangeRepository
 import com.borrowbuddy.app.model.ExchangeStatus
 import com.borrowbuddy.app.util.CampusLocationResolver
 import com.borrowbuddy.app.util.QRCodeHelper
@@ -82,6 +83,10 @@ class ExchangePassBottomSheetFragment(
 
     private var _binding: FragmentBottomSheetExchangePassBinding? = null
     private val binding get() = _binding!!
+    private var resolvedExchangeId: String = ""
+    private var resolvedOwnerName: String = ""
+    private var resolvedZoneName: String = ""
+    private var repoListener: (() -> Unit)? = null
 
     override fun onCreateView(
         inflater: LayoutInflater,
@@ -96,11 +101,11 @@ class ExchangePassBottomSheetFragment(
         super.onViewCreated(view, savedInstanceState)
 
         with(binding) {
-            val resolvedExchangeId = (arguments?.getString(ARG_EXCHANGE_ID) ?: exchangeId).trim()
-            val pin = (arguments?.getString(ARG_FIXED_PIN) ?: fixedPin)?.trim().orEmpty()
+            resolvedExchangeId = (arguments?.getString(ARG_EXCHANGE_ID) ?: exchangeId).trim()
+            val initialArgPin = (arguments?.getString(ARG_FIXED_PIN) ?: fixedPin)?.trim().orEmpty()
             val resolvedTitle = arguments?.getString(ARG_TITLE) ?: item.title
             val resolvedPickupSpot = arguments?.getString(ARG_PICKUP_SPOT) ?: item.pickupSpot
-            val resolvedOwnerName = arguments?.getString(ARG_OWNER_NAME) ?: item.ownerName
+            resolvedOwnerName = arguments?.getString(ARG_OWNER_NAME) ?: item.ownerName
             val resolvedReturnTime = (arguments?.getString(ARG_RETURN_TIME) ?: returnTime)
                 .ifBlank { RETURN_TIME_UNAVAILABLE }
             val resolvedDueLabel = arguments?.getString(ARG_DUE_LABEL)
@@ -112,12 +117,11 @@ class ExchangePassBottomSheetFragment(
             val resolvedAgreedDuration = arguments?.getString(ARG_AGREED_DURATION)
             val resolvedCategory = arguments?.getString(ARG_TARGET_CATEGORY) ?: targetCategory
 
-            val qrPayload = QRCodeHelper.buildHandoverPayload(resolvedExchangeId, pin)
-            val zoneName = CampusLocationResolver.sanitizePickupSpotForDisplay(resolvedPickupSpot)
+            resolvedZoneName = CampusLocationResolver.sanitizePickupSpotForDisplay(resolvedPickupSpot)
 
             tvPassItemTitle.text = resolvedTitle
             tvPassDueTime.text = resolvedDueLabel
-            tvPassSpot.text = "Handover Spot: $zoneName"
+            tvPassSpot.text = "Handover Spot: $resolvedZoneName"
 
             if (!resolvedAgreedDuration.isNullOrBlank()) {
                 tvPassAgreedDuration.text = resolvedAgreedDuration
@@ -126,22 +130,56 @@ class ExchangePassBottomSheetFragment(
                 tvPassAgreedDuration.visibility = View.GONE
             }
 
-            if (qrPayload == null) {
-                ivHandoverQR.setImageDrawable(null)
-                tvHandoverPin.text = "PIN Unavailable"
-                tvHandoverInstructions.text =
-                    "Unable to display handover pass because the exchange ID or 4-digit PIN is missing."
-                Toast.makeText(
-                    requireContext(),
+            val initialPin = initialArgPin.ifBlank {
+                ExchangeRepository.getCachedBorrowPin(resolvedExchangeId).orEmpty()
+            }
+            val initialPayload = QRCodeHelper.buildHandoverPayload(resolvedExchangeId, initialPin)
+
+            if (initialPayload != null) {
+                renderHandoverPass(initialPin, initialPayload)
+            } else if (resolvedExchangeId.isBlank()) {
+                renderUnavailablePass(
                     "Unable to generate handover pass: missing exchange ID or PIN.",
-                    Toast.LENGTH_LONG
-                ).show()
+                    showToast = true
+                )
             } else {
-                tvHandoverPin.text = "PIN: $pin"
-                val qrBitmap = QRCodeHelper.generateHandoverQR(qrPayload, size = 400)
-                ivHandoverQR.setImageBitmap(qrBitmap)
+                ivHandoverQR.setImageDrawable(null)
+                tvHandoverPin.text = "Loading PIN..."
                 tvHandoverInstructions.text =
-                    "Show this QR to $resolvedOwnerName at $zoneName during pickup & return to verify handover."
+                    "Loading your private handover pass..."
+
+                val listener: () -> Unit = {
+                    if (isAdded && _binding != null) {
+                        val hydratedPin = ExchangeRepository.getCachedBorrowPin(resolvedExchangeId).orEmpty()
+                        val hydratedPayload = QRCodeHelper.buildHandoverPayload(resolvedExchangeId, hydratedPin)
+                        if (hydratedPayload != null) {
+                            view.post {
+                                if (isAdded && _binding != null) {
+                                    renderHandoverPass(hydratedPin, hydratedPayload)
+                                }
+                            }
+                        }
+                    }
+                }
+                repoListener = listener
+                ExchangeRepository.registerListener(listener)
+
+                ExchangeRepository.fetchHandoverPinForBorrower(resolvedExchangeId) { fetchedPin, errorMsg ->
+                    view.post {
+                        if (!isAdded || _binding == null) return@post
+                        val fetchedPayload = fetchedPin?.let {
+                            QRCodeHelper.buildHandoverPayload(resolvedExchangeId, it)
+                        }
+                        if (fetchedPin != null && fetchedPayload != null) {
+                            renderHandoverPass(fetchedPin, fetchedPayload)
+                        } else {
+                            renderUnavailablePass(
+                                errorMsg ?: "Unable to display handover pass because the 4-digit PIN is unavailable right now.",
+                                showToast = true
+                            )
+                        }
+                    }
+                }
             }
 
             btnClosePass.setOnClickListener {
@@ -157,7 +195,32 @@ class ExchangePassBottomSheetFragment(
         }
     }
 
+    private fun renderHandoverPass(pin: String, qrPayload: String) {
+        val currentBinding = _binding ?: return
+        currentBinding.tvHandoverPin.text = "PIN: $pin"
+        val qrBitmap = QRCodeHelper.generateHandoverQR(qrPayload, size = 400)
+        currentBinding.ivHandoverQR.setImageBitmap(qrBitmap)
+        currentBinding.tvHandoverInstructions.text =
+            "Show this QR to $resolvedOwnerName at $resolvedZoneName during pickup & return to verify handover."
+    }
+
+    private fun renderUnavailablePass(message: String, showToast: Boolean) {
+        val currentBinding = _binding ?: return
+        currentBinding.ivHandoverQR.setImageDrawable(null)
+        currentBinding.tvHandoverPin.text = "PIN Unavailable"
+        currentBinding.tvHandoverInstructions.text = message
+        if (showToast && isAdded) {
+            Toast.makeText(
+                requireContext(),
+                message,
+                Toast.LENGTH_LONG
+            ).show()
+        }
+    }
+
     override fun onDestroyView() {
+        repoListener?.let { ExchangeRepository.unregisterListener(it) }
+        repoListener = null
         super.onDestroyView()
         _binding = null
     }
