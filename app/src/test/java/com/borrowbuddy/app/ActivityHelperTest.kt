@@ -206,4 +206,71 @@ class ActivityHelperTest {
         }
         assertEquals(listOf(overdueItem.id, borrowedItem.id, awaitingItem.id), sorted.map { it.id })
     }
+
+    @Test
+    fun testActivityTimestamp_prefersLifecycleMilestonesAndLegacyFallbacks() {
+        val base = 1733100000000L
+        val created = base + 1_000L
+        val accepted = base + 2_000L
+        val declined = base + 2_500L
+        val handover = base + 3_000L
+        val returnInitiated = base + 4_000L
+        val completed = base + 5_000L
+        val cancelled = base + 6_000L
+        val genericUpdated = base + 99_000L
+
+        val withAllMilestones = createTestExchange(
+            type = ExchangeType.BORROW,
+            status = ExchangeStatus.AWAITING_RESPONSE,
+            requestDate = "Just now",
+            handoverDate = "Just now"
+        ).copy(
+            createdAtMillis = created,
+            updatedAtMillis = genericUpdated,
+            acceptedAtMillis = accepted,
+            declinedAtMillis = declined,
+            handoverAtMillis = handover,
+            returnInitiatedAtMillis = returnInitiated,
+            completedAtMillis = completed,
+            cancelledAtMillis = cancelled
+        )
+
+        assertEquals(created, ActivityHelper.getActivityTimestampMillis(withAllMilestones.copy(status = ExchangeStatus.AWAITING_RESPONSE)))
+        assertEquals(accepted, ActivityHelper.getActivityTimestampMillis(withAllMilestones.copy(status = ExchangeStatus.ACCEPTED)))
+        assertEquals(accepted, ActivityHelper.getActivityTimestampMillis(withAllMilestones.copy(status = ExchangeStatus.HANDOVER_PENDING)))
+        assertEquals(handover, ActivityHelper.getActivityTimestampMillis(withAllMilestones.copy(status = ExchangeStatus.BORROWED)))
+        assertEquals(handover, ActivityHelper.getActivityTimestampMillis(withAllMilestones.copy(status = ExchangeStatus.OVERDUE)))
+        assertEquals(returnInitiated, ActivityHelper.getActivityTimestampMillis(withAllMilestones.copy(status = ExchangeStatus.RETURN_PENDING)))
+        assertEquals(completed, ActivityHelper.getActivityTimestampMillis(withAllMilestones.copy(status = ExchangeStatus.COMPLETED)))
+        assertEquals(completed, ActivityHelper.getActivityTimestampMillis(withAllMilestones.copy(status = ExchangeStatus.RETURNED)))
+        assertEquals(cancelled, ActivityHelper.getActivityTimestampMillis(withAllMilestones.copy(status = ExchangeStatus.CANCELLED)))
+        assertEquals(declined, ActivityHelper.getActivityTimestampMillis(withAllMilestones.copy(status = ExchangeStatus.DECLINED)))
+
+        // When status-specific milestone is missing, fall back cleanly to updatedAtMillis, then createdAtMillis
+        val missingMilestones = withAllMilestones.copy(
+            acceptedAtMillis = null,
+            declinedAtMillis = null,
+            handoverAtMillis = null,
+            returnInitiatedAtMillis = null,
+            completedAtMillis = null,
+            cancelledAtMillis = null
+        )
+        listOf(
+            ExchangeStatus.ACCEPTED,
+            ExchangeStatus.HANDOVER_PENDING,
+            ExchangeStatus.BORROWED,
+            ExchangeStatus.OVERDUE,
+            ExchangeStatus.RETURN_PENDING,
+            ExchangeStatus.COMPLETED,
+            ExchangeStatus.RETURNED,
+            ExchangeStatus.CANCELLED,
+            ExchangeStatus.DECLINED
+        ).forEach { status ->
+            assertEquals(genericUpdated, ActivityHelper.getActivityTimestampMillis(missingMilestones.copy(status = status)))
+            assertEquals(
+                created,
+                ActivityHelper.getActivityTimestampMillis(missingMilestones.copy(status = status, updatedAtMillis = null))
+            )
+        }
+    }
 }

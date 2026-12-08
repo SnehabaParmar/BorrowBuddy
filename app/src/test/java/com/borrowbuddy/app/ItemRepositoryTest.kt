@@ -124,7 +124,7 @@ class ItemRepositoryTest {
         assertEquals("TECH", item?.category)
         assertEquals("FREE", item?.priceLabel)
         assertEquals(true, item?.isFree)
-        assertEquals("Campus Library", item?.pickupSpot)
+        assertEquals("Main Library", item?.pickupSpot)
         assertEquals("Student", item?.ownerName)
         assertEquals("", item?.ownerUid)
         assertEquals("★ 5.0", item?.rating)
@@ -538,7 +538,7 @@ class ItemRepositoryTest {
         val item = ItemRepository.mapToCampusItem("legacy_doc", legacyData)
         assertNotNull(item)
         assertNull(item?.pickupLocationId)
-        assertEquals("Campus Library", item?.pickupSpot)
+        assertEquals("Main Library", item?.pickupSpot)
     }
 
     @Test

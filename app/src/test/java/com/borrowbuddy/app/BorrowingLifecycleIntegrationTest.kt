@@ -132,7 +132,7 @@ class BorrowingLifecycleIntegrationTest {
         // 2. Borrow request duration selection & submission
         val options = BorrowConfirmBottomSheetFragment.availableDurationOptions(item.maxDuration)
         val sixHourOption = options.first { it.durationMillis == 6L * TimeManagementHelper.MILLIS_PER_HOUR }
-        assertNull(BorrowConfirmBottomSheetFragment.validateSelectionBeforeSubmit(item.maxDuration, sixHourOption))
+        assertNull(BorrowConfirmBottomSheetFragment.validateSelectionBeforeSubmit(item.maxDuration, sixHourOption, borrowerAcknowledged = true))
 
         var submitOk = false
         val createdExchange = BorrowConfirmBottomSheetFragment.submitBorrowRequest(
@@ -140,8 +140,17 @@ class BorrowingLifecycleIntegrationTest {
             selectedOption = sixHourOption,
             borrowerNote = "Need for afternoon exam",
             pin = "4321",
-            dispatcher = BorrowRequestDispatcher { target, returnTime, note, pin, durationMillis, cb ->
-                ExchangeRepository.addBorrowRequest(target, returnTime, note, pin, durationMillis, cb)
+            borrowerAcknowledged = true,
+            dispatcher = BorrowRequestDispatcher { target, returnTime, note, pin, durationMillis, acknowledged, cb ->
+                ExchangeRepository.addBorrowRequest(
+                    item = target,
+                    returnTime = returnTime,
+                    borrowerNote = note,
+                    pin = pin,
+                    requestedDurationMillis = durationMillis,
+                    borrowerAcknowledged = acknowledged,
+                    onComplete = cb
+                )
             }
         ) { ok, _ -> submitOk = ok }
 

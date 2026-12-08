@@ -69,14 +69,17 @@ class TimeManagementHelperTest {
     }
 
     @Test
-    fun parseBorrowDuration_treatsFlexibleAsUnboundedWithoutInventedLimit() {
+    fun parseBorrowDuration_standardizesFlexibleToSevenDaysWithFlexibleFlag() {
         val flexible = TimeManagementHelper.parseBorrowDuration("Flexible")
         assertNotNull(flexible)
         assertEquals(TimeManagementHelper.LABEL_FLEXIBLE, flexible?.canonicalLabel)
         assertTrue(flexible!!.isFlexible)
-        assertNull(flexible.maxDurationMillis)
-        assertNull(TimeManagementHelper.getMaxDurationMillis("Flexible"))
-        assertNull(TimeManagementHelper.calculateMaxReturnDeadlineMillis(sampleStartMillis, "Flexible"))
+        assertEquals(7L * MILLIS_PER_DAY, flexible.maxDurationMillis)
+        assertEquals(7L * MILLIS_PER_DAY, TimeManagementHelper.getMaxDurationMillis("Flexible"))
+        assertEquals(
+            sampleStartMillis + 7L * MILLIS_PER_DAY,
+            TimeManagementHelper.calculateMaxReturnDeadlineMillis(sampleStartMillis, "Flexible")
+        )
     }
 
     @Test
@@ -130,21 +133,31 @@ class TimeManagementHelperTest {
     }
 
     @Test
-    fun isReturnWithinPermittedDuration_flexibleAcceptsArbitraryFutureDatesButRejectsPastOrInvalid() {
+    fun isReturnWithinPermittedDuration_flexibleEnforcesTwoHourMinAndSevenDayMax() {
+        val twoHoursExact = sampleStartMillis + TimeManagementHelper.MIN_BORROW_DURATION_MILLIS
+        val sevenDaysExact = sampleStartMillis + 7L * MILLIS_PER_DAY
         val thirtyDaysLater = sampleStartMillis + 30L * MILLIS_PER_DAY
-        val oneYearLater = sampleStartMillis + 365L * MILLIS_PER_DAY
 
-        assertTrue(TimeManagementHelper.isReturnWithinPermittedDuration("Flexible", sampleStartMillis, sampleStartMillis + 1L))
-        assertTrue(TimeManagementHelper.isReturnWithinPermittedDuration("Flexible", sampleStartMillis, thirtyDaysLater))
-        assertTrue(TimeManagementHelper.isReturnWithinPermittedDuration("Flexible", sampleStartMillis, oneYearLater))
+        assertTrue(TimeManagementHelper.isReturnWithinPermittedDuration("Flexible", sampleStartMillis, twoHoursExact))
+        assertTrue(TimeManagementHelper.isReturnWithinPermittedDuration("Flexible", sampleStartMillis, sevenDaysExact))
 
-        // Equal or past return time rejected even for Flexible
+        // Below 2 hours or beyond 7 days rejected consistently with UI & Firestore rules
+        assertFalse(TimeManagementHelper.isReturnWithinPermittedDuration("Flexible", sampleStartMillis, twoHoursExact - 1L))
+        assertFalse(TimeManagementHelper.isReturnWithinPermittedDuration("Flexible", sampleStartMillis, sampleStartMillis + 1L))
+        assertFalse(TimeManagementHelper.isReturnWithinPermittedDuration("Flexible", sampleStartMillis, sevenDaysExact + 1L))
+        assertFalse(TimeManagementHelper.isReturnWithinPermittedDuration("Flexible", sampleStartMillis, thirtyDaysLater))
+
+        // Equal, past, null, or invalid bounds rejected
         assertFalse(TimeManagementHelper.isReturnWithinPermittedDuration("Flexible", sampleStartMillis, sampleStartMillis))
         assertFalse(TimeManagementHelper.isReturnWithinPermittedDuration("Flexible", sampleStartMillis, sampleStartMillis - 1_000L))
         assertFalse(TimeManagementHelper.isReturnWithinPermittedDuration("Flexible", sampleStartMillis, null))
-        assertFalse(TimeManagementHelper.isReturnWithinPermittedDuration("Flexible", 0L, thirtyDaysLater))
-        assertFalse(TimeManagementHelper.isReturnWithinPermittedDuration("Flexible", -500L, thirtyDaysLater))
-        assertFalse(TimeManagementHelper.isReturnWithinPermittedDuration("Unknown", sampleStartMillis, thirtyDaysLater))
+        assertFalse(TimeManagementHelper.isReturnWithinPermittedDuration("Flexible", 0L, sevenDaysExact))
+        assertFalse(TimeManagementHelper.isReturnWithinPermittedDuration("Flexible", -500L, sevenDaysExact))
+        assertFalse(TimeManagementHelper.isReturnWithinPermittedDuration("Unknown", sampleStartMillis, sevenDaysExact))
+
+        // Minimum 2h applies across fixed policies as well
+        assertTrue(TimeManagementHelper.isReturnWithinPermittedDuration("A Few Hours", sampleStartMillis, twoHoursExact))
+        assertFalse(TimeManagementHelper.isReturnWithinPermittedDuration("A Few Hours", sampleStartMillis, twoHoursExact - 1L))
     }
 
     // ==================== REQUEST EXPIRATION CALCULATIONS ====================

@@ -248,4 +248,57 @@ class ExchangeTimePresenterTest {
             assertEquals("Item is actively borrowed. Return time unavailable.", info.detailStatusDescription)
         }
     }
+
+    @Test
+    fun buildDisplayInfo_usesHandoverAtMillisPriorityAndHidesOverdueAfterReturn() {
+        val fourHours = 4L * MILLIS_PER_HOUR
+        val borrowedWithMilestone = sampleBorrowed(
+            durationLabel = "A Few Hours",
+            requestedDurationMillis = fourHours,
+            updatedAtMillis = handoverAtMillis + 48L * MILLIS_PER_HOUR,
+            expectedReturnDate = "Within 4 hours of pickup"
+        ).copy(
+            handoverAtMillis = handoverAtMillis
+        )
+
+        // Deadline is anchored to handoverAtMillis (Dec 2, 2:00 PM IST), NOT the later updatedAtMillis
+        val infoAtOneHour = ExchangeTimePresenter.buildDisplayInfo(
+            exchange = borrowedWithMilestone,
+            nowMillis = handoverAtMillis + MILLIS_PER_HOUR,
+            zoneId = istZone,
+            locale = Locale.US
+        )
+        assertEquals(ExchangeStatus.BORROWED, infoAtOneHour.effectiveStatus)
+        assertEquals(handoverAtMillis + fourHours, infoAtOneHour.dueAtMillis)
+        assertEquals("Due in 3h", infoAtOneHour.countdownLabel)
+        assertEquals("02 Dec, 2:00 PM", infoAtOneHour.formattedDueDateTime)
+
+        // Past handoverAtMillis + duration transitions to OVERDUE
+        val infoOverdue = ExchangeTimePresenter.buildDisplayInfo(
+            exchange = borrowedWithMilestone,
+            nowMillis = handoverAtMillis + fourHours + 2L * MILLIS_PER_HOUR,
+            zoneId = istZone,
+            locale = Locale.US
+        )
+        assertEquals(ExchangeStatus.OVERDUE, infoOverdue.effectiveStatus)
+        assertTrue(infoOverdue.isOverdue)
+        assertEquals("Overdue by 2h", infoOverdue.countdownLabel)
+
+        // Preserved handoverAtMillis on RETURN_PENDING and COMPLETED must NOT trigger active overdue display
+        val farPastDueNow = handoverAtMillis + 30L * MILLIS_PER_DAY
+        listOf(ExchangeStatus.RETURN_PENDING, ExchangeStatus.COMPLETED).forEach { postBorrowStatus ->
+            val postBorrow = borrowedWithMilestone.copy(status = postBorrowStatus)
+            val postInfo = ExchangeTimePresenter.buildDisplayInfo(
+                exchange = postBorrow,
+                nowMillis = farPastDueNow,
+                zoneId = istZone,
+                locale = Locale.US
+            )
+            assertEquals(handoverAtMillis, postBorrow.handoverAtMillis)
+            assertEquals(postBorrowStatus, postInfo.effectiveStatus)
+            assertNull(postInfo.dueAtMillis)
+            assertNull(postInfo.countdownLabel)
+            assertFalse(postInfo.isOverdue)
+        }
+    }
 }

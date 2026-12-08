@@ -1,0 +1,13 @@
+{
+  "name": "borrowbuddy-rules-test",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test crit1.lock.test.mjs && node --test crit2.pin.test.mjs && node --test crit3.terms.test.mjs && node --test crit3.timestamps.test.mjs && node --test accountability.phase2.test.mjs && node --test accountability.phase3.test.mjs && node --test accountability.phase3.step2.test.mjs"
+  },
+  "devDependencies": {
+    "@firebase/rules-unit-testing": "^3.0.4",
+    "firebase": "^10.14.1"
+  }
+}
