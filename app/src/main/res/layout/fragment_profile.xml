@@ -838,7 +838,65 @@
                     android:layout_height="1dp"
                     android:background="@color/border_light" />
 
-                <!-- Terms & Privacy -->
+                <!-- Privacy Policy -->
+                <LinearLayout
+                    android:id="@+id/rowPrivacyPolicy"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:background="?attr/selectableItemBackground"
+                    android:clickable="true"
+                    android:focusable="true"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal"
+                    android:paddingTop="12dp"
+                    android:paddingBottom="12dp">
+
+                    <ImageView
+                        android:layout_width="20dp"
+                        android:layout_height="20dp"
+                        android:contentDescription="Privacy Policy"
+                        android:src="@drawable/ic_shield"
+                        app:tint="@color/brand_blue" />
+
+                    <LinearLayout
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_marginStart="14dp"
+                        android:layout_marginEnd="8dp"
+                        android:layout_weight="1"
+                        android:orientation="vertical">
+
+                        <TextView
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:fontFamily="sans-serif-bold"
+                            android:text="Privacy Policy"
+                            android:textColor="@color/brand_navy"
+                            android:textSize="13.5sp" />
+
+                        <TextView
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="1dp"
+                            android:fontFamily="sans-serif"
+                            android:text="Data collection, location, and storage practices"
+                            android:textColor="@color/brand_slate"
+                            android:textSize="11sp" />
+                    </LinearLayout>
+
+                    <ImageView
+                        android:layout_width="18dp"
+                        android:layout_height="18dp"
+                        android:contentDescription="Open"
+                        android:src="@drawable/ic_chevron_right" />
+                </LinearLayout>
+
+                <View
+                    android:layout_width="match_parent"
+                    android:layout_height="1dp"
+                    android:background="@color/border_light" />
+
+                <!-- Terms & Conditions -->
                 <LinearLayout
                     android:id="@+id/rowTerms"
                     android:layout_width="match_parent"
@@ -854,7 +912,7 @@
                     <ImageView
                         android:layout_width="20dp"
                         android:layout_height="20dp"
-                        android:contentDescription="Terms"
+                        android:contentDescription="Terms and Conditions"
                         android:src="@drawable/ic_lock"
                         app:tint="@color/brand_blue" />
 
@@ -870,7 +928,7 @@
                             android:layout_width="wrap_content"
                             android:layout_height="wrap_content"
                             android:fontFamily="sans-serif-bold"
-                            android:text="Terms &amp; Privacy Policy"
+                            android:text="Terms &amp; Conditions"
                             android:textColor="@color/brand_navy"
                             android:textSize="13.5sp" />
 
@@ -879,7 +937,7 @@
                             android:layout_height="wrap_content"
                             android:layout_marginTop="1dp"
                             android:fontFamily="sans-serif"
-                            android:text="Community rules, peer liability agreement"
+                            android:text="Community rules, borrowing terms, and responsibilities"
                             android:textColor="@color/brand_slate"
                             android:textSize="11sp" />
                     </LinearLayout>

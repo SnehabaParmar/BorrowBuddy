@@ -14,6 +14,7 @@ import androidx.core.content.ContextCompat
 import androidx.fragment.app.Fragment
 import com.borrowbuddy.app.ActivityHistoryActivity
 import com.borrowbuddy.app.AppPreferencesActivity
+import com.borrowbuddy.app.LegalDocumentActivity
 import com.borrowbuddy.app.ListItemActivity
 import com.borrowbuddy.app.MainActivity
 import com.borrowbuddy.app.MyListingsActivity
@@ -436,12 +437,12 @@ class ProfileFragment : Fragment() {
                 .show()
         }
 
+        binding.rowPrivacyPolicy.setOnClickListener {
+            LegalDocumentActivity.openPrivacyPolicy(requireContext())
+        }
+
         binding.rowTerms.setOnClickListener {
-            MaterialAlertDialogBuilder(requireContext())
-                .setTitle("Terms & Privacy Policy")
-                .setMessage("By using BorrowBuddy on campus, you agree to student honor guidelines and peer responsibility for borrowed property.")
-                .setPositiveButton("Agree", null)
-                .show()
+            LegalDocumentActivity.openTermsAndConditions(requireContext())
         }
     }
 

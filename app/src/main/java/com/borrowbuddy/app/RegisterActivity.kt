@@ -1,25 +1,66 @@
 package com.borrowbuddy.app
 
 import android.content.Intent
+import android.graphics.Color
 import android.os.Bundle
 import android.text.InputType
+import android.text.SpannableString
+import android.text.Spanned
+import android.text.TextPaint
+import android.text.method.LinkMovementMethod
+import android.text.style.ClickableSpan
 import android.util.Patterns
+import android.view.View
 import android.widget.Toast
 import androidx.activity.enableEdgeToEdge
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import com.borrowbuddy.app.databinding.ActivityRegisterBinding
+import com.borrowbuddy.app.model.LegalDocuments
 import com.google.firebase.FirebaseNetworkException
-import com.google.firebase.Timestamp
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.FirebaseAuthInvalidCredentialsException
 import com.google.firebase.auth.FirebaseAuthUserCollisionException
 import com.google.firebase.auth.FirebaseAuthWeakPasswordException
 import com.google.firebase.auth.userProfileChangeRequest
+import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
 
 class RegisterActivity : AppCompatActivity() {
+
+    companion object {
+        internal const val CONSENT_VALIDATION_ERROR =
+            "Please agree to the Terms & Conditions and acknowledge the Privacy Policy to create an account."
+
+        internal fun validateConsentAccepted(isConsentAccepted: Boolean): String? {
+            return if (isConsentAccepted) null else CONSENT_VALIDATION_ERROR
+        }
+
+        internal fun buildNewUserDocumentMap(
+            uid: String,
+            fullName: String,
+            email: String,
+            policyVersion: String = LegalDocuments.CURRENT_POLICY_VERSION,
+            serverTimestampValue: Any = FieldValue.serverTimestamp()
+        ): Map<String, Any> {
+            return hashMapOf(
+                "uid" to uid,
+                "name" to fullName,
+                "email" to email,
+                "createdAt" to serverTimestampValue,
+                "profileImage" to "",
+                "accountStatus" to "active",
+                "termsAccepted" to true,
+                "termsPolicyVersion" to policyVersion,
+                "termsAcceptedAt" to serverTimestampValue,
+                "privacyPolicyAccepted" to true,
+                "privacyPolicyVersion" to policyVersion,
+                "privacyPolicyAcceptedAt" to serverTimestampValue
+            )
+        }
+    }
 
     private lateinit var binding: ActivityRegisterBinding
     private val auth: FirebaseAuth by lazy { FirebaseAuth.getInstance() }
@@ -40,7 +81,50 @@ class RegisterActivity : AppCompatActivity() {
             insets
         }
 
+        setupLegalConsentText()
         setupListeners()
+    }
+
+    private fun setupLegalConsentText() {
+        val fullText = "I have read and agree to the Terms & Conditions and acknowledge the Privacy Policy."
+        val termsLabel = "Terms & Conditions"
+        val privacyLabel = "Privacy Policy"
+        val linkColor = ContextCompat.getColor(this, R.color.brand_blue)
+        val spannable = SpannableString(fullText)
+
+        fun applyLinkSpan(label: String, onClick: () -> Unit) {
+            val start = fullText.indexOf(label)
+            if (start < 0) return
+            val end = start + label.length
+            spannable.setSpan(
+                object : ClickableSpan() {
+                    override fun onClick(widget: View) {
+                        onClick()
+                    }
+
+                    override fun updateDrawState(ds: TextPaint) {
+                        super.updateDrawState(ds)
+                        ds.color = linkColor
+                        ds.isUnderlineText = true
+                        ds.isFakeBoldText = true
+                    }
+                },
+                start,
+                end,
+                Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+            )
+        }
+
+        applyLinkSpan(termsLabel) {
+            LegalDocumentActivity.openTermsAndConditions(this)
+        }
+        applyLinkSpan(privacyLabel) {
+            LegalDocumentActivity.openPrivacyPolicy(this)
+        }
+
+        binding.tvConsentText.text = spannable
+        binding.tvConsentText.movementMethod = LinkMovementMethod.getInstance()
+        binding.tvConsentText.highlightColor = Color.TRANSPARENT
     }
 
     private fun setupListeners() {
@@ -79,6 +163,12 @@ class RegisterActivity : AppCompatActivity() {
         binding.tvLoginLink.setOnClickListener {
             startActivity(Intent(this, LoginActivity::class.java))
             finish()
+        }
+
+        binding.cbAcceptPolicies.setOnCheckedChangeListener { _, isChecked ->
+            if (isChecked) {
+                binding.tvConsentError.visibility = View.GONE
+            }
         }
 
         // Create Account Submit Button
@@ -129,6 +219,16 @@ class RegisterActivity : AppCompatActivity() {
             return
         }
 
+        val consentError = validateConsentAccepted(binding.cbAcceptPolicies.isChecked)
+        if (consentError != null) {
+            binding.tvConsentError.text = consentError
+            binding.tvConsentError.visibility = View.VISIBLE
+            binding.cbAcceptPolicies.requestFocus()
+            Toast.makeText(this, consentError, Toast.LENGTH_LONG).show()
+            return
+        }
+        binding.tvConsentError.visibility = View.GONE
+
         // Execute live Firebase Registration & Cloud Firestore profile creation
         performLiveFirebaseRegistration(fullName, email, password)
     }
@@ -152,14 +252,11 @@ class RegisterActivity : AppCompatActivity() {
                     }
                     user?.updateProfile(profileUpdates)
 
-                    // Create user profile document in Firestore: users/{uid}
-                    val userData = hashMapOf(
-                        "uid" to uid,
-                        "name" to fullName,
-                        "email" to email,
-                        "createdAt" to Timestamp.now(),
-                        "profileImage" to "",
-                        "accountStatus" to "active"
+                    // Create user profile document in Firestore: users/{uid} with server-stamped creation & legal consent
+                    val userData = buildNewUserDocumentMap(
+                        uid = uid,
+                        fullName = fullName,
+                        email = email
                     )
 
                     firestore.collection("users").document(uid).set(userData)
