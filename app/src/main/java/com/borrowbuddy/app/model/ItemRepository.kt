@@ -1,14 +1,15 @@
 package com.borrowbuddy.app.model
 
+import android.util.Log
 import com.borrowbuddy.app.util.ListingAvailabilityStatus
 import com.borrowbuddy.app.util.TimeManagementHelper
 import com.google.firebase.Timestamp
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.firestore.DocumentSnapshot
 import com.google.firebase.firestore.FirebaseFirestore
+import com.google.firebase.firestore.FirebaseFirestoreException
 import com.google.firebase.firestore.ListenerRegistration
 import com.google.firebase.firestore.Query
-import com.google.firebase.firestore.SetOptions
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.CopyOnWriteArrayList
@@ -47,6 +48,7 @@ data class OwnerListingUiState(
  */
 object ItemRepository {
 
+    private const val TAG = "ItemRepository"
     const val COLLECTION_ITEMS = "items"
 
     data class FeedState(
@@ -285,7 +287,7 @@ object ItemRepository {
         val category = (data["category"] as? String)?.ifBlank { "TECH" } ?: "TECH"
         val priceLabel = (data["priceLabel"] as? String)?.ifBlank { "FREE" } ?: "FREE"
         val isFree = (data["isFree"] as? Boolean) ?: (priceLabel.equals("FREE", ignoreCase = true))
-        val pickupSpot = (data["pickupSpot"] as? String)?.ifBlank { "Campus Library" } ?: "Campus Library"
+        val pickupSpot = (data["pickupSpot"] as? String)?.ifBlank { "Main Library" } ?: "Main Library"
         val pickupLocationId = (data["pickupLocationId"] as? String)?.trim()?.takeIf { it.isNotEmpty() }
         val ownerName = (data["ownerName"] as? String)?.ifBlank { "Student" } ?: "Student"
         val ownerUid = (data["ownerUid"] as? String).orEmpty()
@@ -867,27 +869,51 @@ object ItemRepository {
             return
         }
 
+        val itemRef = fs.collection(COLLECTION_ITEMS).document(itemId)
         val now = System.currentTimeMillis()
-        val updates = hashMapOf<String, Any>(
-            "isAvailable" to isAvailable,
-            "updatedAt" to now
-        )
 
-        fs.collection(COLLECTION_ITEMS).document(itemId)
-            .set(updates, SetOptions.merge())
-            .addOnSuccessListener {
-                StudentProfileRepository.updateCurrentUserItemAvailability(itemId, isAvailable, now)
-                onComplete(true, null)
+        fs.runTransaction { transaction ->
+            val snapshot = transaction.get(itemRef)
+            if (!snapshot.exists()) {
+                throw IllegalStateException("This listing no longer exists")
             }
-            .addOnFailureListener { e ->
-                onComplete(false, e.localizedMessage ?: "Failed to update availability")
-            }
+            validateOwnerUnlockedServerItem(snapshot, currentUid, actionLabel = "change availability of")
+
+            transaction.update(
+                itemRef,
+                mapOf(
+                    "isAvailable" to isAvailable,
+                    "updatedAt" to now
+                )
+            )
+            null
+        }.addOnSuccessListener {
+            StudentProfileRepository.updateCurrentUserItemAvailability(itemId, isAvailable, now)
+            onComplete(true, null)
+        }.addOnFailureListener { e ->
+            onComplete(
+                false,
+                mapItemMutationError(
+                    action = "update availability",
+                    itemId = itemId,
+                    error = e,
+                    permissionMessage = "Permission denied while updating listing availability. Verify listing ownership or whether an active exchange holds the lock.",
+                    fallbackMessage = "Failed to update availability"
+                )
+            )
+        }
     }
 
     /**
-     * Deletes an item document from Firestore.
+     * Deletes an item document from Firestore after verifying inside a transaction
+     * that no active exchange holds the item lock.
      */
     fun deleteItem(itemId: String, onComplete: (Boolean, String?) -> Unit) {
+        if (itemId.isBlank()) {
+            onComplete(false, "Listing ID is invalid")
+            return
+        }
+
         val currentUid = try { auth?.currentUser?.uid } catch (_: Exception) { null }
         if (currentUid.isNullOrBlank()) {
             onComplete(false, "Authentication required")
@@ -900,13 +926,77 @@ object ItemRepository {
             return
         }
 
-        fs.collection(COLLECTION_ITEMS).document(itemId)
-            .delete()
-            .addOnSuccessListener {
-                onComplete(true, null)
+        val itemRef = fs.collection(COLLECTION_ITEMS).document(itemId)
+        fs.runTransaction { transaction ->
+            val snapshot = transaction.get(itemRef)
+            if (!snapshot.exists()) {
+                return@runTransaction null
             }
-            .addOnFailureListener { e ->
-                onComplete(false, e.localizedMessage ?: "Failed to delete item")
+            validateOwnerUnlockedServerItem(snapshot, currentUid, actionLabel = "delete")
+
+            transaction.delete(itemRef)
+            null
+        }.addOnSuccessListener {
+            onComplete(true, null)
+        }.addOnFailureListener { e ->
+            onComplete(
+                false,
+                mapItemMutationError(
+                    action = "delete listing",
+                    itemId = itemId,
+                    error = e,
+                    permissionMessage = "Permission denied while deleting listing. Verify listing ownership or whether an active exchange holds the lock.",
+                    fallbackMessage = "Failed to delete item"
+                )
+            )
+        }
+    }
+
+    /**
+     * Verifies inside a Firestore transaction that [snapshot] belongs to [actorUid] and holds
+     * no active exchange lock (missing or exact empty string, without trimming whitespace) before
+     * permitting owner availability changes or deletion.
+     */
+    private fun validateOwnerUnlockedServerItem(
+        snapshot: DocumentSnapshot,
+        actorUid: String,
+        actionLabel: String
+    ) {
+        val ownerUid = snapshot.getString("ownerUid").orEmpty().trim()
+        if (ownerUid != actorUid) {
+            throw IllegalStateException("Only the listing owner can $actionLabel this listing")
+        }
+
+        if (snapshot.contains("activeExchangeId")) {
+            val rawActiveLock = snapshot.get("activeExchangeId")
+            if (rawActiveLock !is String) {
+                throw IllegalStateException("Cannot $actionLabel this listing because its exchange lock is invalid")
             }
+            if (rawActiveLock.isNotEmpty()) {
+                throw IllegalStateException("Cannot $actionLabel this listing while an active exchange is in progress")
+            }
+        }
+    }
+
+    private fun mapItemMutationError(
+        action: String,
+        itemId: String,
+        error: Exception,
+        permissionMessage: String,
+        fallbackMessage: String
+    ): String {
+        val logMessage = "Failed to $action for item $itemId"
+        try {
+            Log.e(TAG, logMessage, error)
+        } catch (_: Throwable) {
+            System.err.println("$TAG: $logMessage (${error.javaClass.simpleName}: ${error.message})")
+        }
+        return if (error is FirebaseFirestoreException &&
+            error.code == FirebaseFirestoreException.Code.PERMISSION_DENIED
+        ) {
+            permissionMessage
+        } else {
+            error.localizedMessage ?: fallbackMessage
+        }
     }
 }

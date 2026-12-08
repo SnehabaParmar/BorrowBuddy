@@ -1,5 +1,6 @@
 package com.borrowbuddy.app.model
 
+import android.util.Log
 import com.borrowbuddy.app.R
 import com.borrowbuddy.app.ui.HandoverVerificationMethod
 import com.borrowbuddy.app.ui.HandoverVerificationResult
@@ -9,12 +10,14 @@ import com.google.firebase.Timestamp
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.firestore.DocumentSnapshot
 import com.google.firebase.firestore.FirebaseFirestore
+import com.google.firebase.firestore.FirebaseFirestoreException
 import com.google.firebase.firestore.ListenerRegistration
 import java.util.Date
 import java.util.concurrent.CopyOnWriteArrayList
 
 object ExchangeRepository {
 
+    private const val TAG = "ExchangeRepository"
     const val COLLECTION_EXCHANGES = "exchanges"
 
     private val repoLock = Any()
@@ -1605,10 +1608,37 @@ object ExchangeRepository {
             }
             val itemSnap = itemRef?.let { transaction.get(it) }
 
-            if (action == TransitionAction.ACCEPT && itemSnap != null && itemSnap.exists()) {
-                val currentlyAvailable = itemSnap.getBoolean("isAvailable") ?: true
+            if (action == TransitionAction.ACCEPT) {
+                if (serverItemId.isBlank() || itemSnap == null || !itemSnap.exists()) {
+                    throw IllegalStateException("This item listing no longer exists")
+                }
+                val itemOwnerUid = itemSnap.getString("ownerUid").orEmpty().trim()
+                if (itemOwnerUid != ownerUid) {
+                    throw IllegalStateException("Listing ownership does not match this exchange")
+                }
+                val currentlyAvailable = if (itemSnap.contains("isAvailable")) {
+                    itemSnap.get("isAvailable") as? Boolean ?: false
+                } else {
+                    true
+                }
                 if (!currentlyAvailable) {
-                    throw IllegalStateException("This item is already committed to another active exchange")
+                    throw IllegalStateException("This item is currently unavailable for borrowing")
+                }
+                val activeExchangeId = readValidatedActiveLockId(itemSnap)
+                if (activeExchangeId.isNotEmpty()) {
+                    throw IllegalStateException("This item is already locked by another active exchange")
+                }
+            }
+
+            if (action == TransitionAction.CONFIRM_RETURN) {
+                if (serverItemId.isBlank()) {
+                    throw IllegalStateException("Listing reference is missing for this exchange")
+                }
+                if (itemSnap != null && itemSnap.exists()) {
+                    val activeExchangeId = readValidatedActiveLockId(itemSnap)
+                    if (activeExchangeId.isNotEmpty() && activeExchangeId != id) {
+                        throw IllegalStateException("Cannot complete return because another active exchange holds this item's lock")
+                    }
                 }
             }
 
@@ -1649,19 +1679,36 @@ object ExchangeRepository {
                         )
                     )
                 } else if (availabilityTarget == true) {
-                    val isOwnerActor = signedInUid == ownerUid
-                    val canBorrowerRestore = action == TransitionAction.CANCEL &&
-                        itemSnap.getBoolean("isAvailable") == false &&
-                        itemSnap.getString("activeExchangeId") == id
-                    if (isOwnerActor || canBorrowerRestore) {
-                        transaction.update(
-                            itemRef,
-                            mapOf(
-                                "isAvailable" to true,
-                                "activeExchangeId" to "",
-                                "updatedAt" to now
+                    if (action == TransitionAction.CONFIRM_RETURN) {
+                        val activeExchangeId = readValidatedActiveLockId(itemSnap)
+                        if (signedInUid == ownerUid &&
+                            (activeExchangeId.isEmpty() || activeExchangeId == id)
+                        ) {
+                            transaction.update(
+                                itemRef,
+                                mapOf(
+                                    "isAvailable" to true,
+                                    "activeExchangeId" to "",
+                                    "updatedAt" to now
+                                )
                             )
-                        )
+                        }
+                    } else if (action == TransitionAction.CANCEL) {
+                        val rawActiveLock = itemSnap.get("activeExchangeId")
+                        val holdsLock = rawActiveLock is String && rawActiveLock == id
+                        if (signedInUid == borrowerUid &&
+                            itemSnap.getBoolean("isAvailable") == false &&
+                            holdsLock
+                        ) {
+                            transaction.update(
+                                itemRef,
+                                mapOf(
+                                    "isAvailable" to true,
+                                    "activeExchangeId" to "",
+                                    "updatedAt" to now
+                                )
+                            )
+                        }
                     }
                 }
             }
@@ -1684,7 +1731,55 @@ object ExchangeRepository {
             synchronized(repoLock) {
                 pendingTransitionIds.remove(id)
             }
-            onComplete?.invoke(false, e.localizedMessage ?: "Failed to update exchange status")
+            logTransitionFailure(action, id, e)
+            val message = mapTransitionFailureMessage(action, e)
+            onComplete?.invoke(false, message)
+        }
+    }
+
+    internal fun mapPermissionDeniedMessage(action: TransitionAction): String {
+        return when (action) {
+            TransitionAction.ACCEPT ->
+                "Permission denied while accepting exchange. The listing may no longer be available, or another exchange may have locked it."
+            TransitionAction.CONFIRM_RETURN ->
+                "Permission denied while completing return. Please verify listing ownership and exchange lock state."
+            TransitionAction.CANCEL ->
+                "Permission denied while cancelling exchange. Verify your participant permissions or listing lock state."
+            else ->
+                "Permission denied while updating exchange."
+        }
+    }
+
+    internal fun mapTransitionFailureMessage(action: TransitionAction, error: Throwable): String {
+        return if (error is FirebaseFirestoreException && error.code == FirebaseFirestoreException.Code.PERMISSION_DENIED) {
+            mapPermissionDeniedMessage(action)
+        } else {
+            error.localizedMessage ?: "Failed to update exchange status"
+        }
+    }
+
+    /**
+     * Reads `activeExchangeId` from [itemSnap] without trimming so whitespace-only values are
+     * rejected consistently with Firestore rules, while treating a missing field as unlocked (`""`)
+     * and rejecting explicit `null` or non-string lock fields.
+     */
+    private fun readValidatedActiveLockId(itemSnap: DocumentSnapshot): String {
+        if (!itemSnap.contains("activeExchangeId")) {
+            return ""
+        }
+        val rawActiveLock = itemSnap.get("activeExchangeId")
+        if (rawActiveLock !is String) {
+            throw IllegalStateException("This item's availability lock is in an invalid state")
+        }
+        return rawActiveLock
+    }
+
+    private fun logTransitionFailure(action: TransitionAction, exchangeId: String, error: Throwable) {
+        val message = "Failed exchange transition $action for exchange $exchangeId"
+        try {
+            Log.e(TAG, message, error)
+        } catch (_: Throwable) {
+            System.err.println("$TAG: $message (${error.javaClass.simpleName}: ${error.message})")
         }
     }
 

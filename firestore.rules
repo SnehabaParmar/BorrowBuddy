@@ -117,6 +117,76 @@ service cloud.firestore {
           && getAfter(/databases/$(database)/documents/exchanges/$(exchangeId)).data.status == 'CANCELLED';
     }
 
+    function isItemBaseAvailableAndUnlocked(itemId, expectedOwnerUid) {
+      return itemId is string
+          && itemId.size() > 0
+          && exists(/databases/$(database)/documents/items/$(itemId))
+          && get(/databases/$(database)/documents/items/$(itemId)).data.ownerUid == expectedOwnerUid
+          && get(/databases/$(database)/documents/items/$(itemId)).data.get('isAvailable', true) == true
+          && get(/databases/$(database)/documents/items/$(itemId)).data.get('activeExchangeId', '') is string
+          && get(/databases/$(database)/documents/items/$(itemId)).data.get('activeExchangeId', '') == '';
+    }
+
+    function isItemAvailableAndUnlocked(itemId, expectedOwnerUid) {
+      return isItemBaseAvailableAndUnlocked(itemId, expectedOwnerUid);
+    }
+
+    function isOwnerAcceptingExchangeLock(itemId, nextData) {
+      return nextData.diff(resource.data).affectedKeys().hasOnly(['isAvailable', 'activeExchangeId', 'updatedAt'])
+          && resource.data.get('isAvailable', true) == true
+          && nextData.isAvailable == false
+          && nextData.activeExchangeId is string
+          && nextData.activeExchangeId.size() > 0
+          && exists(/databases/$(database)/documents/exchanges/$(nextData.activeExchangeId))
+          && get(/databases/$(database)/documents/exchanges/$(nextData.activeExchangeId)).data.itemId == itemId
+          && get(/databases/$(database)/documents/exchanges/$(nextData.activeExchangeId)).data.ownerUid == request.auth.uid
+          && get(/databases/$(database)/documents/exchanges/$(nextData.activeExchangeId)).data.status == 'AWAITING_RESPONSE'
+          && getAfter(/databases/$(database)/documents/exchanges/$(nextData.activeExchangeId)).data.status == 'HANDOVER_PENDING';
+    }
+
+    function isOwnerReleasingExchangeLock(itemId, currentExchangeId, nextData) {
+      return nextData.diff(resource.data).affectedKeys().hasOnly(['isAvailable', 'activeExchangeId', 'updatedAt'])
+          && nextData.isAvailable == true
+          && nextData.get('activeExchangeId', '') is string
+          && nextData.get('activeExchangeId', '') == ''
+          && exists(/databases/$(database)/documents/exchanges/$(currentExchangeId))
+          && get(/databases/$(database)/documents/exchanges/$(currentExchangeId)).data.itemId == itemId
+          && get(/databases/$(database)/documents/exchanges/$(currentExchangeId)).data.ownerUid == request.auth.uid
+          && get(/databases/$(database)/documents/exchanges/$(currentExchangeId)).data.status == 'RETURN_PENDING'
+          && getAfter(/databases/$(database)/documents/exchanges/$(currentExchangeId)).data.status == 'COMPLETED';
+    }
+
+    function isAcceptingExchangeWithAtomicItemLock(exchangeId, itemId, ownerUid) {
+      return isItemBaseAvailableAndUnlocked(itemId, ownerUid)
+          && getAfter(/databases/$(database)/documents/items/$(itemId)).data.isAvailable == false
+          && getAfter(/databases/$(database)/documents/items/$(itemId)).data.activeExchangeId == exchangeId;
+    }
+
+    function isCompletingReturnWithAtomicItemUnlock(exchangeId, itemId) {
+      return itemId is string
+          && itemId.size() > 0
+          && (
+            !exists(/databases/$(database)/documents/items/$(itemId))
+            || (
+              (get(/databases/$(database)/documents/items/$(itemId)).data.get('activeExchangeId', '') == ''
+                  || get(/databases/$(database)/documents/items/$(itemId)).data.get('activeExchangeId', '') == exchangeId)
+              && getAfter(/databases/$(database)/documents/items/$(itemId)).data.isAvailable == true
+              && getAfter(/databases/$(database)/documents/items/$(itemId)).data.get('activeExchangeId', '') == ''
+            )
+          );
+    }
+
+    function isCancellingLockedExchangeWithAtomicItemUnlock(exchangeId, itemId) {
+      return itemId is string
+          && itemId.size() > 0
+          && (
+            !exists(/databases/$(database)/documents/items/$(itemId))
+            || get(/databases/$(database)/documents/items/$(itemId)).data.get('activeExchangeId', '') != exchangeId
+            || (getAfter(/databases/$(database)/documents/items/$(itemId)).data.isAvailable == true
+                && getAfter(/databases/$(database)/documents/items/$(itemId)).data.get('activeExchangeId', '') == '')
+          );
+    }
+
     function isExchangeNotificationPair(exchangeId, senderUid, recipientUid) {
       return exists(/databases/$(database)/documents/exchanges/$(exchangeId))
           && ((get(/databases/$(database)/documents/exchanges/$(exchangeId)).data.ownerUid == senderUid
@@ -144,27 +214,48 @@ service cloud.firestore {
       // Authenticated campus students can browse all available items
       allow read: if request.auth != null;
 
-      // Authenticated students can list/lend items under their authenticated UID
-      allow create: if request.auth != null && request.resource.data.ownerUid == request.auth.uid;
+      // Authenticated students can list/lend items under their authenticated UID;
+      // new listings must start unlocked (activeExchangeId omitted or empty)
+      allow create: if request.auth != null
+                    && request.resource.data.ownerUid == request.auth.uid
+                    && request.resource.data.get('activeExchangeId', '') is string
+                    && request.resource.data.get('activeExchangeId', '') == '';
 
-      // Owner can update without changing ownerUid; borrower can atomically restore availability
-      // ONLY in the same transaction that cancels their active accepted/handover-pending exchange
-      allow update: if request.auth != null && (
-        (resource.data.ownerUid == request.auth.uid
-          && request.resource.data.ownerUid == resource.data.ownerUid)
-        ||
-        (request.resource.data.ownerUid == resource.data.ownerUid
-          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['isAvailable', 'activeExchangeId', 'updatedAt'])
-          && resource.data.isAvailable == false
-          && request.resource.data.isAvailable == true
-          && resource.data.activeExchangeId is string
-          && resource.data.activeExchangeId.size() > 0
-          && request.resource.data.activeExchangeId == ''
-          && isBorrowerCancellingActiveExchange(itemId, resource.data.activeExchangeId))
-      );
+      // Owner can edit/pause/resume only when unlocked, lock atomically on HANDOVER_PENDING acceptance,
+      // or release an existing lock atomically on COMPLETED return; borrower can atomically restore
+      // availability ONLY in the same transaction that cancels their active accepted/handover-pending exchange
+      allow update: if request.auth != null
+                    && request.resource.data.ownerUid == resource.data.ownerUid
+                    && (
+                      (resource.data.ownerUid == request.auth.uid
+                        && (
+                          (resource.data.get('activeExchangeId', '') is string
+                            && resource.data.get('activeExchangeId', '') == ''
+                            && (
+                              (request.resource.data.get('activeExchangeId', '') is string
+                                && request.resource.data.get('activeExchangeId', '') == '')
+                              || isOwnerAcceptingExchangeLock(itemId, request.resource.data)
+                            ))
+                          ||
+                          (resource.data.get('activeExchangeId', '') is string
+                            && resource.data.get('activeExchangeId', '').size() > 0
+                            && isOwnerReleasingExchangeLock(itemId, resource.data.activeExchangeId, request.resource.data))
+                        ))
+                      ||
+                      (request.resource.data.diff(resource.data).affectedKeys().hasOnly(['isAvailable', 'activeExchangeId', 'updatedAt'])
+                        && resource.data.isAvailable == false
+                        && request.resource.data.isAvailable == true
+                        && resource.data.activeExchangeId is string
+                        && resource.data.activeExchangeId.size() > 0
+                        && request.resource.data.activeExchangeId == ''
+                        && isBorrowerCancellingActiveExchange(itemId, resource.data.activeExchangeId))
+                    );
 
-      // Only the item owner can delete their item listing
-      allow delete: if request.auth != null && resource.data.ownerUid == request.auth.uid;
+      // Only the item owner can delete their item listing, and never while an exchange holds the lock
+      allow delete: if request.auth != null
+                    && resource.data.ownerUid == request.auth.uid
+                    && resource.data.get('activeExchangeId', '') is string
+                    && resource.data.get('activeExchangeId', '') == '';
     }
 
     // 4. Campus Requests: campus_requests/{requestId}
@@ -204,8 +295,7 @@ service cloud.firestore {
                     && request.resource.data.pin.size() == 4
                     && !('handoverVerifiedPin' in request.resource.data)
                     && !('handoverVerificationMethod' in request.resource.data)
-                    && exists(/databases/$(database)/documents/items/$(request.resource.data.itemId))
-                    && get(/databases/$(database)/documents/items/$(request.resource.data.itemId)).data.ownerUid == request.resource.data.ownerUid
+                    && isItemAvailableAndUnlocked(request.resource.data.itemId, request.resource.data.ownerUid)
                     && hasAcceptedCurrentPolicies(request.auth.uid);
 
       // Only authorized exchange participants can execute valid status transitions;
@@ -239,19 +329,26 @@ service cloud.firestore {
                     && (
                       (resource.data.ownerUid == request.auth.uid
                         && ((resource.data.status == 'AWAITING_RESPONSE'
-                              && ((request.resource.data.status == 'HANDOVER_PENDING' && request.resource.data.currentStepIndex == 3)
+                              && ((request.resource.data.status == 'HANDOVER_PENDING'
+                                    && request.resource.data.currentStepIndex == 3
+                                    && isAcceptingExchangeWithAtomicItemLock(exchangeId, resource.data.itemId, resource.data.ownerUid))
                                   || (request.resource.data.status == 'DECLINED' && request.resource.data.currentStepIndex == 1)))
                             || (resource.data.status in ['ACCEPTED', 'HANDOVER_PENDING']
                               && request.resource.data.status == 'BORROWED'
                               && request.resource.data.currentStepIndex == 4)
                             || (resource.data.status == 'RETURN_PENDING'
                               && request.resource.data.status == 'COMPLETED'
-                              && request.resource.data.currentStepIndex == 7)))
+                              && request.resource.data.currentStepIndex == 7
+                              && isCompletingReturnWithAtomicItemUnlock(exchangeId, resource.data.itemId))))
                       ||
                       (resource.data.borrowerUid == request.auth.uid
-                        && ((resource.data.status in ['AWAITING_RESPONSE', 'ACCEPTED', 'HANDOVER_PENDING']
+                        && ((resource.data.status == 'AWAITING_RESPONSE'
                               && request.resource.data.status == 'CANCELLED'
                               && request.resource.data.currentStepIndex == 1)
+                            || (resource.data.status in ['ACCEPTED', 'HANDOVER_PENDING']
+                              && request.resource.data.status == 'CANCELLED'
+                              && request.resource.data.currentStepIndex == 1
+                              && isCancellingLockedExchangeWithAtomicItemUnlock(exchangeId, resource.data.itemId))
                             || (resource.data.status in ['BORROWED', 'OVERDUE']
                               && request.resource.data.status == 'RETURN_PENDING'
                               && request.resource.data.currentStepIndex == 5)))
